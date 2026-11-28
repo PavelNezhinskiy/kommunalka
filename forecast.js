@@ -290,7 +290,7 @@ function buildInsights() {
   const se = getTypeReadings('electricity');
   if (se.length >= 3) {
     const a = se[se.length - 2], b = se[se.length - 1];
-    const days = daysBetween(a.date, b.date);
+    const days = daysBetweenR(a, b);
     const avg = calcAvgDailyRate('electricity');
     if (!b.is_reset && b.value > a.value && days >= 3 && avg > 0) {
       const perDay = (b.value - a.value) / days;

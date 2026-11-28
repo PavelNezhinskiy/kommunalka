@@ -5,7 +5,8 @@
    ═══════════════════════════════════════════════════════════════ */
 const ANOMALY_FACTOR = 2.5;                         // во сколько раз выше обычного считаем подозрительным
 const MIN_ABS = { electricity: 25, water: 0.2, heating: 20 };   // ниже этого расхода не ругаемся
-const E = { date: localISO(), heatOpen: true, lastIds: [], lastRows: [] };
+const E = { date: localISO(), time: '', timeAuto: true, heatOpen: true, lastIds: [], lastRows: [] };
+const entryMs = () => pointMs(E.date, HAS_TIME ? E.time : '');
 const ENTRY_GROUPS = () => [
   { key: 'main', title: 'Счётчики', types: ['electricity', 'water_bathroom', 'water_kitchen'] },
   { key: 'heat', title: 'Отопление · распределители', types: HEATING_TYPES, toggle: true },
@@ -18,17 +19,17 @@ function recentDailyRate(type, n = 3) {
   for (let i = s.length - 1; i > 0 && rates.length < n; i--) {
     const a = s[i - 1], b = s[i];
     if (b.is_reset || b.value < a.value) continue;
-    const d = daysBetween(a.date, b.date);
-    if (d <= 0) continue;
+    const d = daysBetweenR(a, b);
+    if (d < 0.25) continue;   // замеры ближе 6 часов друг к другу — шум из-за округления счётчика
     rates.push((b.value - a.value) / d);
   }
   return rates.length ? rates.reduce((x, y) => x + y, 0) / rates.length : 0;
 }
-function expectedValue(type, date) {
+function expectedValue(type) {
   const s = getTypeReadings(type);
   if (!s.length) return null;
   const prev = s[s.length - 1];
-  const days = Math.max(0, daysBetween(prev.date, date));
+  const days = Math.max(0, (entryMs() - wallMs(prev)) / DAY_MS);
   const v = prev.value + recentDailyRate(type) * days;
   const dec = TYPES[type].dec;
   return +v.toFixed(dec);
@@ -37,6 +38,8 @@ function expectedValue(type, date) {
 /* ── Открыть / закрыть ─────────────────────────────────────────── */
 function openEntry() {
   E.date = localISO();
+  E.time = HAS_TIME ? localHM() : '';
+  E.timeAuto = true;
   E.heatOpen = isHeatingSeason();
   buildEntry();
   const ov = $('entry');
@@ -112,10 +115,19 @@ function renderDatebar() {
     <button class="chip ${E.date === today ? 'active' : ''}" onclick="setEntryDate('${today}')">Сегодня</button>
     <button class="chip ${E.date === yest ? 'active' : ''}" onclick="setEntryDate('${yest}')">Вчера</button>
     <label class="chip ${custom ? 'active' : ''}">${icon('cal')}<span>${custom ? dateLabel(E.date, true) : 'Другая дата'}</span>
-      <input type="date" id="r-date" value="${E.date}" max="${today}" onchange="setEntryDate(this.value)"></label>`;
+      <input type="date" id="r-date" value="${E.date}" max="${today}" onchange="setEntryDate(this.value)"></label>
+    ${HAS_TIME ? `<label class="chip ${E.timeAuto ? '' : 'active'}">${icon('clock')}<span>${E.time || 'Время'}</span>
+      <input type="time" id="r-time" value="${E.time}" onchange="setEntryTime(this.value)"></label>` : ''}`;
   $('datebar').querySelectorAll('svg').forEach(s => { s.style.width = '18px'; s.style.height = '18px'; });
 }
-function setEntryDate(d) { if (!d) return; E.date = d; renderDatebar(); refreshEntry(); }
+function setEntryDate(d) {
+  if (!d) return;
+  E.date = d;
+  // время подставляется само только для сегодняшнего дня; у прошлой даты оно обычно неизвестно
+  if (HAS_TIME && E.timeAuto) E.time = d === localISO() ? localHM() : '';
+  renderDatebar(); refreshEntry();
+}
+function setEntryTime(t) { E.time = t || ''; E.timeAuto = !t; renderDatebar(); refreshEntry(); }
 
 /* ── Проверка строки ───────────────────────────────────────────── */
 function entryRowState(type) {
@@ -132,21 +144,22 @@ function baselineRate(type) {
 }
 function entryCheck(type) {
   const { prev, val, filled } = entryRowState(type);
-  const date = E.date;
   if (!filled) return { state: 'empty' };
   if (!prev) return { state: 'first' };
-  if (date < prev.date) return { state: 'before', prev };
+  const nowMs = entryMs(), prevMs = wallMs(prev);
+  if (nowMs < prevMs) return { state: 'before', prev };
   if (val < prev.value) return { state: 'drop', prev };
   if (val === prev.value) return { state: 'same', prev };
   const delta = +(val - prev.value).toFixed(3);
-  const days = Math.round(daysBetween(prev.date, date));
-  const perDay = days > 0 ? delta / days : null;
+  const span = (nowMs - prevMs) / DAY_MS;
+  const perDay = span > 0 ? delta / span : null;
   const base = baselineRate(type);
-  const ratio = (perDay && base > 0) ? perDay / base : null;
-  const cost = days > 0 ? calcVarCost(type, prev.date, date, delta) : null;
+  // на промежутке короче 12 часов темп слишком шумный, чтобы с чем-то сравнивать
+  const ratio = (perDay && base > 0 && span >= 0.5) ? perDay / base : null;
+  const cost = span > 0 ? calcVarCostMs(type, prevMs, nowMs, delta) : null;
   const min = MIN_ABS[TYPES[type].group] || 0;
   const high = ratio && ratio > ANOMALY_FACTOR && delta >= min;
-  return { state: high ? 'high' : 'ok', delta, days, perDay, base, ratio, cost, prev };
+  return { state: high ? 'high' : 'ok', delta, span, perDay, base, ratio, cost, prev };
 }
 
 function refreshEntry() {
@@ -156,22 +169,22 @@ function refreshEntry() {
     const r = entryCheck(t);
     const row = $('row-' + wid(t)), flag = $('flag-' + wid(t)), pv = $('prev-' + wid(t)), inp = $(wid(t));
     // «было …» и подсказка «ожидаем»
-    const ago = prev ? Math.round(daysBetween(prev.date, E.date)) : null;
+    const ago = prev ? (entryMs() - wallMs(prev)) / DAY_MS : null;
     pv.innerHTML = prev
-      ? `было <b>${fmtN(prev.value, cfg.dec)}</b> ${cfg.unit} · ${ago <= 0 ? 'в этот день' : ago + ' дн. назад'}`
+      ? `было <b>${fmtN(prev.value, cfg.dec)}</b> ${cfg.unit} · ${ago <= 0 ? 'в этот день' : fmtSpan(ago) + ' назад'}`
       : 'первое показание';
-    const ex = expectedValue(t, E.date);
+    const ex = expectedValue(t);
     inp.placeholder = ex != null ? `≈ ${fmtN(ex, cfg.dec)}` : '—';
     row.classList.toggle('filled', r.state !== 'empty');
 
     let msg = '';
     switch (r.state) {
       case 'first':  msg = '<span class="ok">первая запись по этому счётчику</span>'; break;
-      case 'before': msg = `<span class="bad">дата раньше последнего показания (${fmtDate(r.prev.date)})</span>`; break;
+      case 'before': msg = `<span class="bad">${HAS_TIME ? 'время' : 'дата'} раньше последнего показания (${fmtStamp(r.prev)})</span>`; break;
       case 'drop':   msg = '<span class="bad">меньше предыдущего — спросим про замену счётчика</span>'; break;
       case 'same':   msg = '<span>без изменений</span>'; break;
       case 'ok': case 'high': {
-        const base = `+${fmtN(r.delta, cfg.dec)} ${cfg.unit}` + (r.days > 0 ? ` за ${r.days} дн.` : '');
+        const base = `+${fmtN(r.delta, cfg.dec)} ${cfg.unit}` + (r.span > 0 ? ` за ${fmtSpan(r.span)}` : '');
         if (r.state === 'high') msg = `<span class="warn">${base} · в ${fmtN(r.ratio, 1)} раза выше обычного — проверьте цифру</span>`;
         else if (r.ratio && r.ratio < 0.4 && r.delta >= (MIN_ABS[cfg.group] || 0) / 2) msg = `<span class="warn">${base} · заметно ниже обычного</span>`;
         else msg = `<span class="ok">${base}${r.cost != null ? ` · ${fmtE(r.cost)}` : ''}</span>`;
@@ -199,6 +212,7 @@ function refreshEntry() {
 async function saveEntry() {
   const date = E.date;
   if (!date) { toast('Укажите дату', 'err'); return; }
+  if (HAS_TIME && E.timeAuto && date === localISO()) E.time = localHM();   // время нажатия «Сохранить»
   const picked = [];
   for (const g of ENTRY_GROUPS()) for (const t of g.types) {
     const r = entryRowState(t);
@@ -210,8 +224,8 @@ async function saveEntry() {
   const early = picked.filter(p => p.check.state === 'before');
   if (early.length) {
     const ok = await askConfirm({
-      title: 'Дата раньше последнего показания',
-      message: early.map(p => `${typeName(p.type)}: последнее ${fmtDate(p.check.prev.date)}`).join('\n') + '\n\nСтатистика по этим счётчикам собьётся. Исправьте дату или сохраните как есть.',
+      title: HAS_TIME ? 'Время раньше последнего показания' : 'Дата раньше последнего показания',
+      message: early.map(p => `${typeName(p.type)}: последнее ${fmtStamp(p.check.prev)}`).join('\n') + '\n\nСтатистика по этим счётчикам собьётся. Исправьте дату или сохраните как есть.',
       ok: 'Сохранить как есть', cancel: 'Исправить',
     });
     if (!ok) return;
@@ -237,18 +251,21 @@ async function saveEntry() {
   if (high.length) {
     const ok = await askConfirm({
       title: 'Расход заметно выше обычного',
-      message: high.map(p => `${typeName(p.type)}: +${fmtN(p.check.delta, TYPES[p.type].dec)} за ${p.check.days} дн. (в ${fmtN(p.check.ratio, 1)} раза)`).join('\n'),
+      message: high.map(p => `${typeName(p.type)}: +${fmtN(p.check.delta, TYPES[p.type].dec)} за ${fmtSpan(p.check.span)} (в ${fmtN(p.check.ratio, 1)} раза)`).join('\n'),
       ok: 'Сохранить', cancel: 'Проверю',
     });
     if (!ok) return;
   }
 
-  // две записи за одну дату — расход между ними не посчитается
-  const dup = picked.filter(p => readings.some(r => r.type === p.type && r.date === date));
+  // две записи на одну и ту же минуту — расход между ними не посчитается
+  const at = entryMs();
+  const dup = picked.filter(p => readings.some(r => r.type === p.type && wallMs(r) === at));
   if (dup.length) {
     const ok = await askConfirm({
-      title: `За ${dateLabel(date, true)} уже есть показания`,
-      message: dup.map(p => typeName(p.type)).join(', ') + '\n\nДве записи за одну дату — расход между ними не посчитается.',
+      title: HAS_TIME && E.time ? `На ${dateLabel(date, true)} ${E.time} уже есть показания` : `За ${dateLabel(date, true)} уже есть показания`,
+      message: dup.map(p => typeName(p.type)).join(', ') + (HAS_TIME
+        ? '\n\nЗамеры в одно и то же время — расход между ними не посчитается. Укажите время, чтобы записи различались.'
+        : '\n\nДве записи за одну дату — расход между ними не посчитается.'),
       ok: 'Всё равно сохранить', cancel: 'Отмена',
     });
     if (!ok) return;
@@ -257,12 +274,13 @@ async function saveEntry() {
   const btn = $('entry-save');
   btn.disabled = true; btn.textContent = 'Сохраняю…';
   const before = safeBalance();
-  const rows = picked.map(p => ({ date, type: p.type, value: p.val, is_reset: !!p.is_reset }));
+  const measured_at = HAS_TIME ? toMeasuredAt(date, E.time) : null;
+  const rows = picked.map(p => ({ date, type: p.type, value: p.val, is_reset: !!p.is_reset, ...(HAS_TIME ? { measured_at } : {}) }));
   const { data, error } = await sb.from('readings').insert(rows).select();
   if (error) { toast('Ошибка: ' + error.message, 'err'); refreshEntry(); return; }
   readings.push(...data);
   E.lastIds = data.map(r => r.id);
-  syncToSheets(picked.map(p => buildSheetsRow(p.type, date, p.val, p.prev)));
+  syncToSheets(picked.map(p => buildSheetsRow(p.type, date, p.val, p.prev, HAS_TIME ? E.time : '')));
   buzz([12, 40, 12]);
 
   closeEntry();
@@ -281,7 +299,7 @@ function showEntryResult(picked, date, before, after) {
     if (!(c.delta > 0)) { lines.push({ p, sub: c.state === 'first' ? 'первая запись' : 'без изменений', cost: null }); continue; }
     if (c.cost) total += c.cost;
     if (cfg.group === 'heating') heatUnits += c.delta * cfg.factor;
-    let sub = `+${fmtN(c.delta, cfg.dec)} ${cfg.unit}` + (c.days ? ` за ${c.days} дн.` : '');
+    let sub = `+${fmtN(c.delta, cfg.dec)} ${cfg.unit}` + (c.span > 0 ? ` за ${fmtSpan(c.span)}` : '');
     if (c.ratio && cfg.group !== 'heating') {
       const pct = Math.round((c.ratio - 1) * 100);
       if (Math.abs(pct) >= 10) sub += ` · ${pct > 0 ? '+' : '−'}${Math.abs(pct)}% к обычному`;
@@ -293,7 +311,7 @@ function showEntryResult(picked, date, before, after) {
     const d = after - before;
     balLine = `<div class="advice" style="margin-top:14px">${icon('spark')}<div>Итог года по электричеству: <b>${after >= 0 ? 'вернут' : 'доплата'} ≈ ${euro0(Math.abs(after))} €</b> (${d >= 0 ? '+' : '−'}${euro0(Math.abs(d))} € с прошлого раза).</div></div>`;
   }
-  openSheet(`<div class="modal-title">Записано · ${dateLabel(date)}</div>
+  openSheet(`<div class="modal-title">Записано · ${dateLabel(date)}${HAS_TIME && E.time ? ' ' + E.time : ''}</div>
     <div class="list flat">${lines.map(l => `<div class="row">
       <span class="dot" style="background:${typeColor(l.p.type)}"></span>
       <div class="row-main"><div class="row-title" style="font-size:var(--fs-sub)">${typeName(l.p.type)}</div><div class="row-sub">${esc(l.sub)}</div></div>
@@ -365,13 +383,13 @@ function saveBlob(blob, name) {
 }
 function exportCsv() {
   const num = (v, d) => v == null ? '' : String(+(+v).toFixed(d)).replace('.', ',');
-  const lines = [['Дата', 'Счётчик', 'Комната', 'Показание', 'Расход', 'Дней', 'Стоимость €', 'Замена счётчика'].join(';')];
+  const lines = [['Дата', 'Счётчик', 'Комната', 'Показание', 'Расход', 'Дней', 'Стоимость €', 'Замена счётчика', 'Время'].join(';')];
   const all = [];
   for (const t of Object.keys(TYPES)) all.push(...enrichReadings(t));
-  all.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  all.sort((a, b) => a.date.localeCompare(b.date) || wallMs(a) - wallMs(b) || a.id - b.id);
   for (const r of all) {
     const m = SHEETS_TYPE_MAP[r.type];
-    lines.push([fmtDate(r.date), m.type, m.room, num(r.value, 3), num(r.delta, 3), r.days ?? '', num(r.cost, 2), r.is_reset ? 'да' : ''].join(';'));
+    lines.push([fmtDate(r.date), m.type, m.room, num(r.value, 3), num(r.delta, 3), r.days ?? '', num(r.cost, 2), r.is_reset ? 'да' : '', hmOf(r)].join(';'));
   }
   saveBlob(new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `kommunalka-pokazaniya-${localISO()}.csv`);
   toast(`Выгружено ${all.length} показаний`, 'ok');

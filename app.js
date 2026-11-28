@@ -25,6 +25,8 @@ const TARIFF_UNITS = {electricity:'кВт·ч', water:'м³', heating:'взв.е
 let readings = [], tariffs = [], advances = [], settlements = [];
 let editingTariffId = null, editingReadingId = null;
 let analyticsPeriod = 6, charts = {};
+let monthlyMode = 'total';   // 'total' — всего за месяц, 'perday' — в среднем за день
+let HAS_TIME = false;   // в базе есть колонка readings.measured_at (docs/measured-at-migration.sql)
 
 // ─── SUPABASE ─────────────────────────────────────────────────
 async function loadAll() {
@@ -41,6 +43,7 @@ async function loadAll() {
   if (failed) { const e = new Error(failed.error.message); e.code = failed.error.code; throw e; }
 
   readings    = r.data    || [];
+  if (readings.length) HAS_TIME = 'measured_at' in readings[0];
   tariffs     = t.data    || [];
   advances    = adv.data  || [];
   settlements = sett.data || [];
@@ -322,6 +325,34 @@ function localISO(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 function daysBetween(d1,d2){ return (new Date(d2)-new Date(d1))/86400000; }
+
+// ─── ВРЕМЯ ЗАМЕРА ─────────────────────────────────────────────
+// measured_at пуст у старых записей: такой замер считается началом суток даты,
+// поэтому прежние расчёты не меняются. Арифметика идёт во «времени на часах»
+// (UTC-метка локальных компонентов), чтобы переход на летнее время не давал
+// суток по 23 и 25 часов.
+const DAY_MS = 86400000;
+function hmOf(r) {
+  if (!r.measured_at) return '';
+  const d = new Date(r.measured_at);
+  return isNaN(d) ? '' : String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+}
+function pointMs(date, hm) {
+  const [y,m,d] = date.split('-').map(Number);
+  const [h,mi] = (hm || '00:00').split(':').map(Number);
+  return Date.UTC(y, m-1, d, h||0, mi||0);
+}
+function wallMs(r) { return pointMs(r.date, hmOf(r)); }
+function dayMs(date) { return pointMs(date, ''); }
+function isoOfMs(ms) { return new Date(ms).toISOString().slice(0,10); }
+function daysBetweenR(a, b) { return (wallMs(b) - wallMs(a)) / DAY_MS; }
+function localHM(d = new Date()) { return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0'); }
+function toMeasuredAt(date, hm) { return hm ? new Date(`${date}T${hm}:00`).toISOString() : null; }
+function fmtStamp(r) { const t = hmOf(r); return fmtDate(r.date) + (t ? ' ' + t : ''); }
+// «3 дн.» или «5 ч» — для промежутков короче суток
+function fmtSpan(days) {
+  return days >= 0.95 ? `${Math.round(days)} дн.` : `${Math.max(1, Math.round(days * 24))} ч`;
+}
 function fmtDate(d){ const[y,m,dd]=d.split('-'); return `${dd}.${m}.${y}`; }
 function fmtN(n,dec=0){ return n==null?'—':n.toLocaleString('ru-RU',{minimumFractionDigits:dec,maximumFractionDigits:dec}); }
 function fmtE(c){ return c==null?'—':c.toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' €'; }
@@ -338,23 +369,28 @@ function getTariffAt(tariffType, date) {
 // ─── COST CALCULATION ─────────────────────────────────────────
 // Variable cost: delta × factor × rate, prorated across tariff changes
 function calcVarCost(type, date1, date2, rawDelta) {
+  return calcVarCostMs(type, dayMs(date1), dayMs(date2), rawDelta);
+}
+// t1, t2 — метки wallMs/pointMs; тариф меняется в полночь даты effective_from
+function calcVarCostMs(type, t1, t2, rawDelta) {
   if (rawDelta <= 0) return 0;
   const tariffType = TYPES[type].tariff;
   const factor = TYPES[type].factor;
   const amount = rawDelta * factor;
   const changes = tariffs
-    .filter(t => t.type===tariffType && t.effective_from>date1 && t.effective_from<=date2)
+    .filter(t => t.type===tariffType && dayMs(t.effective_from)>t1 && dayMs(t.effective_from)<=t2)
     .sort((a,b) => a.effective_from.localeCompare(b.effective_from));
-  const st = getTariffAt(tariffType, date1);
+  const st = getTariffAt(tariffType, isoOfMs(t1));
   if (!st) return null;
-  const total = daysBetween(date1, date2);
+  const total = t2 - t1;
   if (total <= 0) return 0;
-  let cost=0, seg=date1, rate=st.rate;
+  let cost=0, seg=t1, rate=st.rate;
   for(const tc of changes){
-    cost += (daysBetween(seg,tc.effective_from)/total)*amount*rate;
-    seg=tc.effective_from; rate=tc.rate;
+    const tm = dayMs(tc.effective_from);
+    cost += ((tm-seg)/total)*amount*rate;
+    seg=tm; rate=tc.rate;
   }
-  cost += (daysBetween(seg,date2)/total)*amount*rate;
+  cost += ((t2-seg)/total)*amount*rate;
   return +cost.toFixed(4);
 }
 
@@ -376,22 +412,24 @@ function calcFixedProrated(tariffType, date1, date2) {
 
 // ─── PER-TYPE READINGS ────────────────────────────────────────
 function getTypeReadings(type) {
-  return readings.filter(r=>r.type===type).sort((a,b)=>a.date.localeCompare(b.date)||a.id-b.id);
+  return readings.filter(r=>r.type===type)
+    .sort((a,b)=>a.date.localeCompare(b.date)||wallMs(a)-wallMs(b)||a.id-b.id);
 }
 
 function enrichReadings(type) {
   const sorted = getTypeReadings(type);
   return sorted.map((r,i)=>{
     const prev = i>0 ? sorted[i-1] : null;
-    let delta=null, cost=null, days=null;
+    let delta=null, cost=null, days=null, span=null;
     if(prev){
+      span = daysBetweenR(prev, r);
       days = Math.round(daysBetween(prev.date,r.date));
       if(!r.is_reset && r.value>=prev.value){
         delta = +(r.value-prev.value).toFixed(3);
-        cost = calcVarCost(type, prev.date, r.date, delta);
+        cost = calcVarCostMs(type, wallMs(prev), wallMs(r), delta);
       }
     }
-    return {...r, delta, cost, days};
+    return {...r, delta, cost, days, span};
   }).reverse();
 }
 
@@ -405,22 +443,21 @@ function getMonthlyType(type, monthsBack) {
     const prev=sorted[i-1], curr=sorted[i];
     if(curr.is_reset || curr.value<prev.value) continue;
     const delta = curr.value-prev.value;
-    const d1=new Date(prev.date), d2=new Date(curr.date);
-    const totalDays = (d2-d1)/86400000;
-    if(totalDays<=0) continue;
-    let day=new Date(d1);
-    while(day<d2){
-      const next=new Date(day); next.setDate(next.getDate()+1);
-      if(next>d2) break;
-      const frac = 1/totalDays;
-      const key = `${day.getFullYear()}-${String(day.getMonth()+1).padStart(2,'0')}`;
+    const t1 = wallMs(prev), t2 = wallMs(curr);
+    const total = t2 - t1;
+    if(total<=0) continue;
+    // расход делится между календарными днями пропорционально часам внутри дня
+    for(let day=Math.floor(t1/DAY_MS)*DAY_MS; day<t2; day+=DAY_MS){
+      const part = Math.min(t2, day+DAY_MS) - Math.max(t1, day);
+      if(part<=0) continue;
+      const frac = part/total;
+      const ds = isoOfMs(day);
+      const key = ds.slice(0,7);
       if(!months[key]) months[key]={cons:0, cost:0, days:0};
       months[key].cons += delta*frac;
-      months[key].days += 1;
-      const ds = day.toISOString().split('T')[0];
+      months[key].days += part/DAY_MS;
       const t = getTariffAt(TYPES[type].tariff, ds);
       if(t) months[key].cost += delta*frac*TYPES[type].factor*t.rate;
-      day=next;
     }
   }
   return months;
@@ -479,6 +516,8 @@ function openEditReading(id) {
   if(!r) return;
   editingReadingId = id;
   document.getElementById('e-date').value = r.date;
+  document.getElementById('e-time').value = hmOf(r);
+  document.getElementById('e-time-fg').style.display = HAS_TIME ? '' : 'none';
   document.getElementById('e-type').value = r.type;
   document.getElementById('e-value').value = r.value;
   document.getElementById('e-reset').checked = r.is_reset||false;
@@ -493,7 +532,9 @@ async function saveEditReading() {
   if(!date||isNaN(value)){ toast('Заполните все поля','err'); return; }
   const btn=document.getElementById('save-reading-btn');
   btn.disabled=true;
-  const {data,error}=await sb.from('readings').update({date,type,value,is_reset}).eq('id',editingReadingId).select().single();
+  const patch={date,type,value,is_reset};
+  if(HAS_TIME) patch.measured_at=toMeasuredAt(date, document.getElementById('e-time').value);
+  const {data,error}=await sb.from('readings').update(patch).eq('id',editingReadingId).select().single();
   btn.disabled=false;
   if(error){ toast('Ошибка: '+error.message,'err'); return; }
   const idx=readings.findIndex(r=>r.id===editingReadingId);
@@ -785,12 +826,12 @@ async function syncTariffToSheets(tariff, action) {
   } catch(e) { /* silent */ }
 }
 
-function buildSheetsRow(type, date, value, prevReading) {
+function buildSheetsRow(type, date, value, prevReading, hm) {
   const m = SHEETS_TYPE_MAP[type] || {type, room:''};
   let delta = '', cost = '';
   if (prevReading && !prevReading.is_reset && value > prevReading.value) {
     delta = +(value - prevReading.value).toFixed(3);
-    cost  = calcVarCost(type, prevReading.date, date, delta) ?? '';
+    cost  = calcVarCostMs(type, wallMs(prevReading), pointMs(date, hm), delta) ?? '';
   }
   return { date, type: m.type, room: m.room, value, delta, cost };
 }
@@ -803,8 +844,8 @@ function calcAvgDailyRate(type) {
   for (let i = 1; i < sorted.length - 1; i++) { // exclude last (just saved)
     const prev = sorted[i-1], curr = sorted[i];
     if (curr.is_reset || curr.value < prev.value) continue;
-    const d = Math.round(daysBetween(prev.date, curr.date));
-    if (d > 0) { tCons += curr.value - prev.value; tDays += d; }
+    const d = daysBetweenR(prev, curr);
+    if (d >= 0.25) { tCons += curr.value - prev.value; tDays += d; }   // короче 6 ч — слишком шумно для счётчика
   }
   return tDays > 0 ? tCons / tDays : 0;
 }
@@ -813,12 +854,19 @@ function calcAvgDailyRate(type) {
 let analyticsView = 'monthly';
 let yoyMode = 'full';       // 'full' | 'ytd'
 let dailyPeriod = 6;        // months for daily view
+let dailyCompare = false;   // наложить тот же период год назад
 
 function setYoyMode(mode, btn) {
   yoyMode = mode;
   document.querySelectorAll('.ym').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
   renderAnalytics();
+}
+
+function toggleDailyCompare(btn) {
+  dailyCompare = !dailyCompare;
+  btn.classList.toggle('active', dailyCompare);
+  renderDailyView();
 }
 
 function setDailyPeriod(months, btn) {
@@ -838,6 +886,13 @@ function setAnalyticsView(view, btn) {
   renderAnalytics();
 }
 
+function setMonthlyMode(mode, btn) {
+  monthlyMode = mode;
+  document.querySelectorAll('.mm').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  renderAnalytics();
+}
+
 function setPeriod(months, btn) {
   analyticsPeriod=months;
   document.querySelectorAll('.pp').forEach(b=>b.classList.remove('active'));
@@ -846,8 +901,26 @@ function setPeriod(months, btn) {
 }
 
 // ── Chart helpers ─────────────────────────────────────────────
+// бледная версия цвета столбика: rgba(r,g,b,a) или #rrggbbaa
+function fadeColor(c) {
+  if (/^rgba\(/.test(c)) return c.replace(/,\s*[\d.]+\)$/, ',.28)');
+  if (/^#[0-9a-f]{8}$/i.test(c)) return c.slice(0,7) + '47';
+  return c;
+}
+// CSS-переменные canvas не понимает — подставляем значение
+function resolveColor(c) {
+  const m = /^var\((--[\w-]+)\)$/.exec(c);
+  return m ? getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim() || c : c;
+}
+
 function makeChart(id, labels, datasets, yLabel, opts={}) {
   if(charts[id]){ charts[id].destroy(); delete charts[id]; }
+  if(opts.partialIdx && opts.partialIdx.length){
+    for(const ds of datasets){
+      if(ds.type==='line' || typeof ds.backgroundColor!=='string') continue;
+      ds.backgroundColor = labels.map((_,i)=> opts.partialIdx.includes(i) ? fadeColor(ds.backgroundColor) : ds.backgroundColor);
+    }
+  }
   const el = document.getElementById(id);
   if(!el) return;
   const ctx = el.getContext('2d');
@@ -862,8 +935,9 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
           callbacks: opts.tooltipCb ? {label: opts.tooltipCb} : undefined}
       },
       scales:{
-        x:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10}},stacked:opts.stacked!==false},
-        y:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10}},
+        x:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10},
+             ...(opts.maxTicks?{maxTicksLimit:opts.maxTicks,autoSkip:true,maxRotation:0}:{})},stacked:opts.stacked!==false},
+        y:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10}},...(opts.zero?{beginAtZero:true}:{}),
            title:{display:!!yLabel,text:yLabel,color:chartTheme().text},
            stacked:opts.stacked!==false}
       }
@@ -872,8 +946,8 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
 }
 
 // avgLine dataset (type: line, dashed)
-function avgDataset(label, values, color) {
-  const nonZero = values.filter(v=>v>0);
+function avgDataset(label, values, color, skip=[]) {
+  const nonZero = values.filter((v,i)=>v>0 && !skip.includes(i));
   const avg = nonZero.length ? nonZero.reduce((a,b)=>a+b,0)/nonZero.length : 0;
   return {
     type:'line', label:`Среднее (${fmtN(avg,1)})`,
@@ -1056,63 +1130,52 @@ function renderYoY(all) {
     {label:y2, data:cost2, backgroundColor:'rgba(34,197,94,.25)',borderColor:'#22c55e', borderWidth:1, borderRadius:3},
   ],'€',{stacked:false});
 
-  // YoY Table
-  const tableEl = document.getElementById('yoy-table');
-  const totalCons1 = {e:0,w:0,h:0,c:0};
-  const totalCons2 = {e:0,w:0,h:0,c:0};
-  let rowsHtml = `<thead>
-    <tr>
-      <th class="yoy-th" style="text-align:left">Месяц</th>
-      <th class="yoy-th">${y1}</th><th class="yoy-th">${y2}</th><th class="yoy-th">Δ</th>
-      <th class="yoy-th">${y1}</th><th class="yoy-th">${y2}</th><th class="yoy-th">Δ</th>
-      <th class="yoy-th">${y1}</th><th class="yoy-th">${y2}</th><th class="yoy-th">Δ</th>
-      <th class="yoy-th">€ ${y1}</th><th class="yoy-th">€ ${y2}</th><th class="yoy-th">Δ</th>
-    </tr></thead><tbody>`;
+  // Карточки по месяцам: у каждой строки подписано, что это и в чём измеряется
+  const FULL = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+  const dpct = (a,b) => (a>0 && b>0) ? (a-b)/b*100 : null;
+  const dHtml = p => p==null ? '<span class="delta-neutral">—</span>'
+    : `<span class="${Math.abs(p)<3?'delta-neutral':p>0?'delta-up':'delta-down'}">${p>0?'+':''}${p.toFixed(0)}%</span>`;
+  const metricRows = m => [
+    ['var(--elec)', 'Электричество', 'кВт·ч', 0, m.e],
+    ['var(--bath)', 'Вода',          'м³',    2, m.w],
+    ['var(--heat)', 'Отопление',     'взв. ед.', 1, m.h],
+    ['var(--text2)','Расходы',       '€',     2, m.c],
+  ].map(([color, name, unit, dec, [a,b]]) => `<div class="mc-row">
+      <span class="mc-name"><i style="background:${color}"></i><em>${name}<small>${unit}</small></em></span>
+      <span>${a ? fmtN(a,dec) : '—'}</span><span>${b ? fmtN(b,dec) : '—'}</span>${dHtml(dpct(a,b))}</div>`).join('');
+  const card = (title, tag, m, cls='') => `<div class="mcard ${cls}">
+      <div class="mcard-head"><b>${title}</b>${tag||''}</div>
+      <div class="mc-row mc-hdr"><span></span><span>${y1}</span><span>${y2}</span><span>Δ</span></div>
+      ${metricRows(m)}</div>`;
 
-  const modeLabel = yoyMode==='ytd' ? ` (YTD ${MLABELS[curMoIdx]})` : '';
-  rowsHtml = rowsHtml.replace('Таблица', `Таблица${modeLabel}`);
-
+  const tot = {e:[0,0], w:[0,0], h:[0,0], c:[0,0]};
+  const monthCards = [];
+  let bothMonths = 0;
   activeMos.forEach((mo,i)=>{
     const e1=gm(all.elec,y1,mo,'cons'), e2=gm(all.elec,y2,mo,'cons');
-    const ww1=gm(all.bath,y1,mo,'cons')+gm(all.kitch,y1,mo,'cons');
-    const ww2=gm(all.bath,y2,mo,'cons')+gm(all.kitch,y2,mo,'cons');
+    const w1=gm(all.bath,y1,mo,'cons')+gm(all.kitch,y1,mo,'cons');
+    const w2=gm(all.bath,y2,mo,'cons')+gm(all.kitch,y2,mo,'cons');
     const h1=gm(all.heat,y1,mo,'cons'), h2=gm(all.heat,y2,mo,'cons');
-    const c1=cost1[i], c2=cost2[i];
-    totalCons1.e+=e1; totalCons2.e+=e2;
-    totalCons1.w+=ww1; totalCons2.w+=ww2;
-    totalCons1.h+=h1; totalCons2.h+=h2;
-    totalCons1.c+=c1; totalCons2.c+=c2;
-    const skipRow = !e1&&!e2&&!ww1&&!ww2&&!h1&&!h2;
-    if(skipRow) return;
-    const dCls = (a,b) => !a||!b?'':'yoy-delta-'+(a>b?'pos':'neg');
-    const dStr = (a,b) => (!a&&!b)?'—':!a||!b?'—':`${a>b?'+':''}${fmtN(a-b,1)}`;
-    rowsHtml += `<tr>
-      <td class="yoy-td">${MLABELS[i]}</td>
-      <td class="yoy-td">${e1?fmtN(e1,0):'—'}</td><td class="yoy-td">${e2?fmtN(e2,0):'—'}</td>
-      <td class="yoy-td ${dCls(e1,e2)}">${dStr(e1,e2)}</td>
-      <td class="yoy-td">${ww1?fmtN(ww1,2):'—'}</td><td class="yoy-td">${ww2?fmtN(ww2,2):'—'}</td>
-      <td class="yoy-td ${dCls(ww1,ww2)}">${dStr(ww1,ww2)}</td>
-      <td class="yoy-td">${h1?fmtN(h1,1):'—'}</td><td class="yoy-td">${h2?fmtN(h2,1):'—'}</td>
-      <td class="yoy-td ${dCls(h1,h2)}">${dStr(h1,h2)}</td>
-      <td class="yoy-td">${c1?fmtE(c1):'—'}</td><td class="yoy-td">${c2?fmtE(c2):'—'}</td>
-      <td class="yoy-td ${dCls(c1,c2)}">${dStr(c1,c2)}</td>
-    </tr>`;
+    const has1 = !!(e1||w1||h1), has2 = !!(e2||w2||h2);
+    if (!has1 && !has2) return;
+    // постоянная плата начисляется и в месяцах без показаний — такой «расход» не сравниваем
+    const c1 = has1 ? cost1[i] : 0, c2 = has2 ? cost2[i] : 0;
+    if (has1 && has2) {
+      bothMonths++;
+      tot.e[0]+=e1; tot.e[1]+=e2; tot.w[0]+=w1; tot.w[1]+=w2;
+      tot.h[0]+=h1; tot.h[1]+=h2; tot.c[0]+=c1; tot.c[1]+=c2;
+    }
+    // месяц с неполными данными нельзя честно сравнивать с полным прошлогодним
+    const k1 = `${y1}-${mo}`;
+    const covered = Math.max(all.elec[k1]?.days||0, all.bath[k1]?.days||0, all.heat[k1]?.days||0);
+    const partial = covered > 0 && covered < daysInMonthKey(k1) * 0.9;
+    monthCards.push(card(FULL[i], partial ? `<span class="pill warn">данных за ${Math.round(covered)} дн.</span>` : '',
+      {e:[e1,e2], w:[w1,w2], h:[h1,h2], c:[c1,c2]}));
   });
-  // Totals row
-  const dCls=(a,b)=>!a||!b?'':'yoy-delta-'+(a>b?'pos':'neg');
-  const dStr=(a,b)=>(!a&&!b)?'—':!a||!b?'—':`${a>b?'+':''}${fmtN(a-b,1)}`;
-  rowsHtml+=`<tr style="font-weight:700;background:var(--bg3)">
-    <td class="yoy-td">Итого</td>
-    <td class="yoy-td">${fmtN(totalCons1.e,0)}</td><td class="yoy-td">${fmtN(totalCons2.e,0)}</td>
-    <td class="yoy-td ${dCls(totalCons1.e,totalCons2.e)}">${dStr(totalCons1.e,totalCons2.e)}</td>
-    <td class="yoy-td">${fmtN(totalCons1.w,2)}</td><td class="yoy-td">${fmtN(totalCons2.w,2)}</td>
-    <td class="yoy-td ${dCls(totalCons1.w,totalCons2.w)}">${dStr(totalCons1.w,totalCons2.w)}</td>
-    <td class="yoy-td">${fmtN(totalCons1.h,1)}</td><td class="yoy-td">${fmtN(totalCons2.h,1)}</td>
-    <td class="yoy-td ${dCls(totalCons1.h,totalCons2.h)}">${dStr(totalCons1.h,totalCons2.h)}</td>
-    <td class="yoy-td">${fmtE(totalCons1.c)}</td><td class="yoy-td">${fmtE(totalCons2.c)}</td>
-    <td class="yoy-td ${dCls(totalCons1.c,totalCons2.c)}">${dStr(totalCons1.c,totalCons2.c)}</td>
-  </tr>`;
-  tableEl.innerHTML = rowsHtml + '</tbody>';
+  const head = yoyMode==='ytd' ? `Итого, январь — ${FULL[curMoIdx].toLowerCase()}` : 'Итого';
+  const totTag = `<span class="pill">${bothMonths} ${plural(bothMonths,'месяц','месяца','месяцев')} с данными в обоих годах</span>`;
+  document.getElementById('yoy-cards').innerHTML =
+    card(head, totTag, tot, 'total') + monthCards.join('');
 }
 
 // ── Main render ───────────────────────────────────────────────
@@ -1131,6 +1194,7 @@ function renderAnalytics() {
 
   // ── Monthly view ──────────────────────────────────────────
   const P = analyticsPeriod;
+  const perDay = monthlyMode === 'perday';
   const gv = (obj,k,f)=>{ const e=obj[k]; return e?(e[f]||0):0; };
   let keys = allKeys;
   if(P>0){
@@ -1141,58 +1205,101 @@ function renderAnalytics() {
   }
   const labels = keys.map(fmtMKey);
 
-  const eVals = keys.map(k=>+gv(all.elec,k,'cons').toFixed(0));
-  const bVals = keys.map(k=>+gv(all.bath,k,'cons').toFixed(2));
-  const kVals = keys.map(k=>+gv(all.kitch,k,'cons').toFixed(2));
-  const hVals = keys.map(k=>+gv(all.heat,k,'cons').toFixed(1));
-  const wVals = keys.map((k,i)=>+(bVals[i]+kVals[i]).toFixed(2));
+  // дни с данными в каждом месяце: нужны и для «в день», и чтобы пометить неполные месяцы
+  const dEl = keys.map(k=>gv(all.elec,k,'days'));
+  const dWa = keys.map(k=>Math.max(gv(all.bath,k,'days'), gv(all.kitch,k,'days')));
+  const dHe = keys.map(k=>gv(all.heat,k,'days'));
+  const dCov = keys.map((_,i)=>Math.max(dEl[i], dWa[i], dHe[i]));
+  const dim = k => daysInMonthKey(k);
+  // «Всего» сравнивает месяцы разной длины и неполные — «В день» это выравнивает
+  const per = (vals, days, dec) => perDay ? vals.map((v,i)=> days[i]>0 ? +(v/days[i]).toFixed(dec) : 0) : vals;
+  const partialOf = (ks, days) => perDay ? [] : ks.map((_,i)=>i).filter(i => days[i]>0 && days[i] < dim(ks[i])*0.9);
+  const unit = u => perDay ? u+'/день' : u;
+  const setTitle = (id, text) => { const el=document.getElementById(id); if(el) el.textContent = text; };
+  const tail = perDay ? ' в день, в среднем за месяц' : ' в месяц';
+
+  const eRaw = keys.map(k=>+gv(all.elec,k,'cons').toFixed(0));
+  const bRaw = keys.map(k=>+gv(all.bath,k,'cons').toFixed(2));
+  const kRaw = keys.map(k=>+gv(all.kitch,k,'cons').toFixed(2));
+  const hRaw = keys.map(k=>+gv(all.heat,k,'cons').toFixed(1));
+
+  const eVals = per(eRaw, dEl, 1);
+  const bVals = per(bRaw, dWa, 3);
+  const kVals = per(kRaw, dWa, 3);
+  const wVals = keys.map((_,i)=>+(bVals[i]+kVals[i]).toFixed(3));
+  const hVals = per(hRaw, dHe, 2);
+
+  const pe = partialOf(keys, dEl), pw = partialOf(keys, dWa);
+  setTitle('t-elec',  `Электричество, кВт·ч${tail}`);
+  setTitle('t-water', `Вода, м³${tail}`);
+  setTitle('t-heat',  `Отопление по комнатам, взв. ед.${tail}`);
+  setTitle('t-cost',  `Расходы, €${tail}`);
 
   makeChart('chart-elec', labels, [
     {label:'кВт·ч', data:eVals, backgroundColor:'rgba(224,168,46,.8)',borderColor:'#e0a82e',borderWidth:1,borderRadius:3},
-    avgDataset('', eVals, chartTheme().text),
-  ],'кВт·ч');
+    avgDataset('', eVals, chartTheme().text, pe),
+  ],unit('кВт·ч'),{partialIdx:pe});
 
   makeChart('chart-water', labels, [
     {label:'Ванная', data:bVals,  backgroundColor:'rgba(74,159,216,.8)',borderColor:'#4a9fd8',borderWidth:1,borderRadius:3},
     {label:'Кухня',  data:kVals,  backgroundColor:'rgba(63,169,138,.8)',borderColor:'#3fa98a',borderWidth:1,borderRadius:3},
-    avgDataset('', wVals, chartTheme().text),
-  ],'м³');
+    avgDataset('', wVals, chartTheme().text, pw),
+  ],unit('м³'),{partialIdx:pw});
 
   // Отопление — с разбивкой по комнатам: видно, какая комната съедает больше.
   // Счётчики поставили в ноябре 2024, поэтому пустые месяцы до первого
   // показания отрезаем — иначе график на 80% состоит из пустоты.
   const roomMonthly = {};
   for (const t of HEATING_TYPES) roomMonthly[t] = getMonthlyType(t, 0);
-  let hStart = keys.findIndex(k => hVals[keys.indexOf(k)] > 0);
+  let hStart = keys.findIndex((k,i) => hRaw[i] > 0);
   if (hStart < 0) hStart = 0;
   const hKeys   = keys.slice(hStart);
   const hLabels = labels.slice(hStart);
+  const dHeS    = dHe.slice(hStart);
+  const ph = partialOf(hKeys, dHeS);
 
   const roomDatasets = HEATING_TYPES.map(t => ({
     label: TYPES[t].room,
-    data: hKeys.map(k => +(((roomMonthly[t][k]?.cons) || 0) * TYPES[t].factor).toFixed(1)),
-    backgroundColor: ROOM_COLORS[t] + 'cc',
-    borderColor: ROOM_COLORS[t], borderWidth:1, borderRadius:2, stack:'h',
+    data: per(hKeys.map(k => +(((roomMonthly[t][k]?.cons) || 0) * TYPES[t].factor).toFixed(1)), dHeS, 2),
+    backgroundColor: resolveColor(ROOM_COLORS[t]) + 'cc',
+    borderColor: resolveColor(ROOM_COLORS[t]), borderWidth:1, borderRadius:2, stack:'h',
   }));
   makeChart('chart-heat', hLabels,
-    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text)], 'взв.ед');
+    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text, ph)], unit('взв.ед'), {partialIdx:ph});
 
   renderHeatingRooms(hKeys, roomMonthly);
 
   const eFixed=keys.map(k=>monthFixed('electricity',k));
   const wFixed=keys.map(k=>monthFixed('water',k));
   const hFixed=keys.map(k=>monthFixed('heating',k));
-  const costTotals = keys.map(k=>monthTotalCost(k,all));
+  // переменная часть делится на дни с данными, постоянная плата — на дни календарного месяца
+  const vN = arr => perDay ? arr.map((v,i)=> dCov[i]>0 ? +(v/dCov[i]).toFixed(3) : 0) : arr;
+  const fN = arr => perDay ? arr.map((v,i)=> +(v/dim(keys[i])).toFixed(3)) : arr;
+  const cE  = vN(keys.map(k=>+gv(all.elec,k,'cost').toFixed(2)));
+  const cW  = vN(keys.map(k=>+((all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0)).toFixed(2)));
+  const cH  = vN(keys.map(k=>+gv(all.heat,k,'cost').toFixed(2)));
+  const cEf = fN(eFixed), cWf = fN(wFixed), cHf = fN(hFixed);
+  const costTotals = perDay
+    ? keys.map((_,i)=>+(cE[i]+cW[i]+cH[i]+cEf[i]+cWf[i]+cHf[i]).toFixed(2))
+    : keys.map(k=>monthTotalCost(k,all));
+  const pc = partialOf(keys, dCov);
 
   makeChart('chart-cost', labels, [
-    {label:'Свет',  data:keys.map(k=>+gv(all.elec,k,'cost').toFixed(2)),  backgroundColor:'rgba(224,168,46,.8)',borderColor:'#e0a82e',borderWidth:1,stack:'s'},
-    {label:'Свет · фикс.', data:eFixed,  backgroundColor:'rgba(224,168,46,.28)', borderColor:'#e0a82e',borderWidth:1,stack:'s'},
-    {label:'Вода',  data:keys.map(k=>{return +((all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0)).toFixed(2);}), backgroundColor:'rgba(74,159,216,.8)',borderColor:'#4a9fd8',borderWidth:1,stack:'s'},
-    {label:'Вода · фикс.', data:wFixed,  backgroundColor:'rgba(74,159,216,.28)', borderColor:'#4a9fd8',borderWidth:1,stack:'s'},
-    {label:'Отопление',  data:keys.map(k=>+gv(all.heat,k,'cost').toFixed(2)), backgroundColor:'rgba(212,85,63,.8)',borderColor:'#d4553f',borderWidth:1,stack:'s'},
-    {label:'Отопление · фикс.', data:hFixed,  backgroundColor:'rgba(212,85,63,.28)',  borderColor:'#d4553f',borderWidth:1,stack:'s'},
-    avgDataset('', costTotals, chartTheme().text),
-  ],'€');
+    {label:'Свет',  data:cE,  backgroundColor:'rgba(224,168,46,.8)',borderColor:'#e0a82e',borderWidth:1,stack:'s'},
+    {label:'Свет · фикс.', data:cEf,  backgroundColor:'rgba(224,168,46,.28)', borderColor:'#e0a82e',borderWidth:1,stack:'s'},
+    {label:'Вода',  data:cW, backgroundColor:'rgba(74,159,216,.8)',borderColor:'#4a9fd8',borderWidth:1,stack:'s'},
+    {label:'Вода · фикс.', data:cWf,  backgroundColor:'rgba(74,159,216,.28)', borderColor:'#4a9fd8',borderWidth:1,stack:'s'},
+    {label:'Отопление',  data:cH, backgroundColor:'rgba(212,85,63,.8)',borderColor:'#d4553f',borderWidth:1,stack:'s'},
+    {label:'Отопление · фикс.', data:cHf,  backgroundColor:'rgba(212,85,63,.28)',  borderColor:'#d4553f',borderWidth:1,stack:'s'},
+    avgDataset('', costTotals, chartTheme().text, pc),
+  ],perDay?'€/день':'€',{partialIdx:pc});
+
+  const hint = document.getElementById('monthly-hint');
+  if (hint) hint.innerHTML = perDay
+    ? 'Расход за месяц поделён на число дней с данными — месяцы разной длины и неполные месяцы сравнимы.'
+    : (pe.length||pw.length||ph.length||pc.length
+        ? 'Бледные столбики — месяцы, по которым данные неполные (чаще всего текущий). В пунктирное среднее они не входят. Переключитесь на «В день», чтобы сравнивать их честно.'
+        : '');
 
   renderDataIssues();
 }
@@ -1260,12 +1367,12 @@ function findDataIssues() {
     const s = getTypeReadings(type);
     for (let i = 1; i < s.length; i++) {
       const prev = s[i-1], curr = s[i];
-      if (prev.date === curr.date) {
+      if (wallMs(prev) === wallMs(curr)) {
         issues.push({ kind:'dup', type, id:curr.id,
-          text:`${TYPES[type].label}: две записи за ${fmtDate(curr.date)} (${fmtN(prev.value,TYPES[type].dec)} и ${fmtN(curr.value,TYPES[type].dec)}) — расход между ними не учитывается` });
+          text:`${TYPES[type].label}: две записи на ${fmtStamp(curr)} (${fmtN(prev.value,TYPES[type].dec)} и ${fmtN(curr.value,TYPES[type].dec)}) — расход между ними не учитывается${HAS_TIME && !curr.measured_at ? '. Укажите время замера, чтобы записи различались' : ''}` });
       } else if (curr.value < prev.value && !curr.is_reset) {
         issues.push({ kind:'drop', type, id:curr.id,
-          text:`${TYPES[type].label}: ${fmtDate(curr.date)} показание упало с ${fmtN(prev.value,TYPES[type].dec)} до ${fmtN(curr.value,TYPES[type].dec)} без отметки о замене счётчика — период выпал из статистики` });
+          text:`${TYPES[type].label}: ${fmtStamp(curr)} показание упало с ${fmtN(prev.value,TYPES[type].dec)} до ${fmtN(curr.value,TYPES[type].dec)} без отметки о замене счётчика — период выпал из статистики` });
       }
     }
   }
@@ -1293,125 +1400,173 @@ function renderDataIssues() {
     </div>`;
 }
 
-// ── Daily rate view ───────────────────────────────────────────
+// ── Дневной ряд ───────────────────────────────────────────────
+// Каждому календарному дню присваивается средний расход его интервала между
+// замерами (разница ÷ длительность). Если в сутки попадает несколько интервалов
+// (замеры внутри дня) — среднее, взвешенное по часам.
+const DAILY_META = {
+  electricity:    { title:'Электричество',           unit:'кВт·ч/день',  dec:1, tdec:0, color:'#e0a82e' },
+  water:          { title:'Вода (всего)',            unit:'м³/день',     dec:3, tdec:2, color:'#4a9fd8' },
+  water_bathroom: { title:'Вода (ванная)',           unit:'м³/день',     dec:3, tdec:2, color:'#4a9fd8' },
+  water_kitchen:  { title:'Вода (кухня)',            unit:'м³/день',     dec:3, tdec:2, color:'#3fa98a' },
+  heating:        { title:'Отопление (все комнаты)', unit:'взв.ед/день', dec:2, tdec:0, color:'#d4553f' },
+  cost:           { title:'Расходы',                 unit:'€/день',      dec:2, tdec:2, color:'#7d869c' },
+};
+const DAILY_ROOM_HEX = {
+  heating_bathroom:'#ef4444', heating_kitchen:'#f97316', heating_bedroom:'#a855f7',
+  heating_kids:'#ec4899',     heating_living:'#06b6d4',
+};
+
+// dayMs → { rate: ед/день (сырые показания), cost: € переменной части в день }
+function buildDailyMap(type) {
+  const cfg = TYPES[type], s = getTypeReadings(type), acc = new Map();
+  for (let i = 1; i < s.length; i++) {
+    const prev = s[i-1], curr = s[i];
+    if (curr.is_reset || curr.value < prev.value) continue;
+    const t1 = wallMs(prev), t2 = wallMs(curr), total = t2 - t1;
+    if (total <= 0) continue;
+    const rate = (curr.value - prev.value) / (total / DAY_MS);
+    for (let day = Math.floor(t1 / DAY_MS) * DAY_MS; day < t2; day += DAY_MS) {
+      const part = Math.min(t2, day + DAY_MS) - Math.max(t1, day);
+      if (part <= 0) continue;
+      const a = acc.get(day) || { w: 0, rate: 0, cost: 0 };
+      const tar = getTariffAt(cfg.tariff, isoOfMs(day));
+      a.w += part; a.rate += rate * part;
+      if (tar) a.cost += rate * cfg.factor * tar.rate * part;
+      acc.set(day, a);
+    }
+  }
+  const out = new Map();
+  for (const [day, a] of acc) out.set(day, { rate: a.rate / a.w, cost: a.cost / a.w });
+  return out;
+}
+
+// dayMs → значение выбранного ряда
+function dailyMapOf(sel) {
+  const sum = parts => {
+    const out = new Map();
+    for (const { map, k, field } of parts)
+      for (const [d, v] of map) out.set(d, (out.get(d) || 0) + v[field] * k);
+    return out;
+  };
+  if (TYPES[sel]) return sum([{ map: buildDailyMap(sel), k: 1, field: 'rate' }]);
+  if (sel === 'water') return sum(['water_bathroom', 'water_kitchen'].map(t => ({ map: buildDailyMap(t), k: 1, field: 'rate' })));
+  if (sel === 'heating') return sum(HEATING_TYPES.map(t => ({ map: buildDailyMap(t), k: TYPES[t].factor, field: 'rate' })));
+  // расходы: переменная часть всех счётчиков + постоянная плата / 365
+  const out = sum(Object.keys(TYPES).map(t => ({ map: buildDailyMap(t), k: 1, field: 'cost' })));
+  for (const d of [...out.keys()]) {
+    let fixed = 0;
+    for (const tt of ['electricity', 'water', 'heating']) {
+      const tar = getTariffAt(tt, isoOfMs(d));
+      if (tar && tar.fixed_cost) fixed += tar.fixed_cost / 365;
+    }
+    out.set(d, out.get(d) + fixed);
+  }
+  return out;
+}
+
 function renderDailyView() {
-  const selType = document.getElementById('daily-type')?.value || 'electricity';
-  const isHeat  = selType === 'heating';
+  const sel  = document.getElementById('daily-type')?.value || 'electricity';
+  const meta = DAILY_META[sel] || DAILY_META.electricity;
+  const unitBase = meta.unit.replace('/день', '');
+  const titleEl = document.getElementById('daily-chart-title');
+  const sumEl   = document.getElementById('daily-summary');
+  const roomsCard = document.getElementById('daily-rooms-card');
+  const lbl = d => { const [y, m, dd] = isoOfMs(d).split('-'); return `${dd}.${m}.${y.slice(2)}`; };
 
-  // Build point series: one point per reading interval = avg units/day
-  function buildSeries(type) {
-    const sorted = getTypeReadings(type);
-    const pts = [];
-    for (let i = 1; i < sorted.length; i++) {
-      const prev = sorted[i-1], curr = sorted[i];
-      if (curr.is_reset || curr.value < prev.value) continue;
-      const days = Math.round(daysBetween(prev.date, curr.date));
-      if (days <= 0) continue;
-      const rate = (curr.value - prev.value) / days;
-      pts.push({ x: curr.date, y: +rate.toFixed(4) });
-    }
-    return pts;
+  const full = dailyMapOf(sel);
+  const days = [...full.keys()].sort((a, b) => a - b);
+  if (titleEl) titleEl.textContent = `${meta.title} — средний расход в день`;
+  if (!days.length) {
+    for (const id of ['chart-daily', 'chart-daily-rooms']) if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+    if (sumEl) sumEl.innerHTML = '<div class="empty">Недостаточно показаний для расчёта</div>';
+    if (roomsCard) roomsCard.style.display = 'none';
+    return;
   }
 
-  // Period filter
-  let cutoffDate = null;
+  // период отсчитывается от последнего дня с данными этого ряда
+  const last = days[days.length - 1];
+  let first = days[0];
   if (dailyPeriod > 0) {
-    const d = new Date(); d.setMonth(d.getMonth() - dailyPeriod);
-    cutoffDate = d.toISOString().slice(0,10);
+    const d = new Date(last); d.setUTCMonth(d.getUTCMonth() - dailyPeriod);
+    first = Math.max(first, d.getTime());
   }
-  function filterPts(pts) { return cutoffDate ? pts.filter(p => p.x >= cutoffDate) : pts; }
+  const range = [];
+  for (let d = first; d <= last; d += DAY_MS) range.push(d);
+  const vals = range.map(d => full.has(d) ? full.get(d) : null);
+  const round = v => v == null ? null : +v.toFixed(4);
 
-  const COLORS = {
-    electricity:      '#f59e0b',
-    water_bathroom:   '#3b82f6',
-    water_kitchen:    '#10b981',
-    heating_bathroom: '#ef4444',
-    heating_kitchen:  '#f97316',
-    heating_bedroom:  '#a855f7',
-    heating_kids:     '#ec4899',
-    heating_living:   '#06b6d4',
-  };
-  const ROOM_LABELS = {
-    heating_bathroom:'Ванная', heating_kitchen:'Кухня',
-    heating_bedroom:'Спальная', heating_kids:'Детская', heating_living:'Зал'
-  };
+  // скользящее среднее за 7 дней (по доступным дням окна)
+  const ma = vals.map((_, i) => {
+    let sm = 0, n = 0;
+    for (let j = i - 3; j <= i + 3; j++) { const v = vals[j]; if (v != null) { sm += v; n++; } }
+    return n >= 3 ? round(sm / n) : null;
+  });
 
-  const dailyCard = document.getElementById('daily-rooms-card');
+  let prevVals = null;
+  if (dailyCompare) {
+    prevVals = range.map(d => {
+      const x = new Date(d); x.setUTCFullYear(x.getUTCFullYear() - 1);
+      return full.has(x.getTime()) ? full.get(x.getTime()) : null;
+    });
+  }
 
-  if (!isHeat) {
-    // Single-type line chart
-    const pts = filterPts(buildSeries(selType));
-    const labels = pts.map(p => fmtDate(p.x));
-    const data   = pts.map(p => p.y);
-    const unit   = TYPES[selType].unit;
-    const color  = COLORS[selType] || '#7d869c';
-    const titleEl = document.getElementById('daily-chart-title');
-    if (titleEl) titleEl.textContent = `${TYPES[selType].label} — потребление ${unit}/день между показаниями`;
-    makeChart('chart-daily', labels, [{
-      type: 'line', label: unit+'/день', data,
-      borderColor: color, backgroundColor: color+'33',
-      borderWidth: 2, pointRadius: 3, fill: true, tension: 0.3,
-    }], unit+'/день', {stacked: false, type:'line'});
-    if (dailyCard) dailyCard.style.display = 'none';
-  } else {
-    // Heating: total weighted units/day chart
-    const heatPts = [];
-    {
-      const allByDate = {};
-      for (const type of HEATING_TYPES) {
-        const sorted = getTypeReadings(type);
-        for (let i = 1; i < sorted.length; i++) {
-          const prev = sorted[i-1], curr = sorted[i];
-          if (curr.is_reset || curr.value < prev.value) continue;
-          const days = Math.round(daysBetween(prev.date, curr.date));
-          if (days <= 0) continue;
-          const rate = (curr.value - prev.value) / days * TYPES[type].factor;
-          if (!allByDate[curr.date]) allByDate[curr.date] = 0;
-          allByDate[curr.date] += rate;
-        }
-      }
-      const sorted = Object.entries(allByDate).sort((a,b)=>a[0].localeCompare(b[0]));
-      for (const [x, y] of sorted) {
-        if (cutoffDate && x < cutoffDate) continue;
-        heatPts.push({ x, y: +y.toFixed(3) });
-      }
+  const T = chartTheme();
+  const datasets = [
+    { type:'line', label:'В день', data: vals.map(round), borderColor: meta.color, backgroundColor: meta.color + '33',
+      borderWidth: 1.5, pointRadius: 0, fill: true, stepped: 'middle', spanGaps: false },
+    { type:'line', label:'Скользящее среднее, 7 дн.', data: ma, borderColor: T.text, borderWidth: 1.5, borderDash: [5, 4],
+      pointRadius: 0, fill: false, tension: 0.3, spanGaps: false },
+  ];
+  if (prevVals) datasets.push({ type:'line', label:'Год назад', data: prevVals.map(round), borderColor: meta.color + '88',
+    borderWidth: 1.2, pointRadius: 0, fill: false, stepped: 'middle', spanGaps: false });
+  makeChart('chart-daily', range.map(lbl), datasets, meta.unit,
+    { stacked:false, type:'line', maxTicks:7, zero:true, tooltipCb: c => `${c.dataset.label}: ${fmtN(c.parsed.y, meta.dec)} ${unitBase}` });
+
+  // отопление: те же сутки по комнатам (показания распределителей, без коэффициентов)
+  if (sel === 'heating') {
+    if (roomsCard) roomsCard.style.display = '';
+    const roomDs = HEATING_TYPES.map(t => {
+      const m = buildDailyMap(t);
+      return { type:'line', label: TYPES[t].room, data: range.map(d => m.has(d) ? round(m.get(d).rate) : null),
+        borderColor: DAILY_ROOM_HEX[t], backgroundColor: DAILY_ROOM_HEX[t] + '22', borderWidth: 1.5, pointRadius: 0,
+        fill: false, stepped: 'middle', spanGaps: false };
+    });
+    makeChart('chart-daily-rooms', range.map(lbl), roomDs, 'ед/день', { stacked:false, type:'line', maxTicks:7, zero:true });
+  } else if (roomsCard) {
+    roomsCard.style.display = 'none';
+  }
+
+  // итоги периода
+  const have = vals.filter(v => v != null);
+  const total = have.reduce((a, b) => a + b, 0);
+  const avg = total / have.length;
+  let mx = -Infinity, mn = Infinity, mxD = 0, mnD = 0;
+  vals.forEach((v, i) => {
+    if (v == null) return;
+    if (v > mx) { mx = v; mxD = range[i]; }
+    if (v < mn) { mn = v; mnD = range[i]; }
+  });
+  const rows = [
+    ['Среднее в день', `${fmtN(avg, meta.dec)} ${unitBase}`],
+    ['Всего за период', `${fmtN(total, meta.tdec)} ${unitBase}`],
+    ['Больше всего', `${fmtN(mx, meta.dec)} · ${lbl(mxD)}`],
+    ['Меньше всего', `${fmtN(mn, meta.dec)} · ${lbl(mnD)}`],
+    ['Дней с данными', `${have.length} из ${range.length}`],
+  ];
+  if (prevVals) {
+    const pv = prevVals.filter(v => v != null);
+    if (pv.length >= 14) {
+      const pAvg = pv.reduce((a, b) => a + b, 0) / pv.length, pct = (avg - pAvg) / pAvg * 100;
+      const cls = Math.abs(pct) < 3 ? 'delta-neutral' : pct > 0 ? 'delta-up' : 'delta-down';
+      rows.splice(2, 0, ['Год назад, в день', `${fmtN(pAvg, meta.dec)} ${unitBase} <span class="${cls}">${pct > 0 ? '+' : ''}${pct.toFixed(0)}%</span>`]);
+    } else {
+      rows.splice(2, 0, ['Год назад', 'нет данных за этот период']);
     }
-    const titleEl = document.getElementById('daily-chart-title');
-    if (titleEl) titleEl.textContent = 'Отопление суммарно (взв.ед/день)';
-    makeChart('chart-daily', heatPts.map(p=>fmtDate(p.x)), [{
-      type:'line', label:'взв.ед/день', data: heatPts.map(p=>p.y),
-      borderColor:'#d4553f', backgroundColor:'#ef444433',
-      borderWidth:2, pointRadius:3, fill:true, tension:0.3,
-    }], 'взв.ед/день', {stacked:false, type:'line'});
-
-    // Rooms chart
-    if (dailyCard) dailyCard.style.display = '';
-    const roomDatasets = HEATING_TYPES.map(type => {
-      const pts = filterPts(buildSeries(type));
-      return {
-        type:'line', label: ROOM_LABELS[type]||type,
-        data: pts.map(p=>p.y),
-        borderColor: COLORS[type], backgroundColor: COLORS[type]+'22',
-        borderWidth:1.5, pointRadius:2, fill:false, tension:0.3,
-        // Align with all dates union — use sparse approach
-        // Actually build a dict
-        _pts: pts
-      };
-    });
-    // Collect all dates from all rooms
-    const allDates = [...new Set(HEATING_TYPES.flatMap(type => filterPts(buildSeries(type)).map(p=>p.x)))].sort();
-    const roomDs = HEATING_TYPES.map((type, i) => {
-      const ptMap = Object.fromEntries(filterPts(buildSeries(type)).map(p=>[p.x, p.y]));
-      return {
-        type:'line', label: ROOM_LABELS[type]||type,
-        data: allDates.map(d => ptMap[d] ?? null),
-        borderColor: COLORS[type], backgroundColor: COLORS[type]+'22',
-        borderWidth:1.5, pointRadius:2, fill:false, tension:0.3,
-        spanGaps: false
-      };
-    });
-    makeChart('chart-daily-rooms', allDates.map(fmtDate), roomDs, 'ед/день', {stacked:false, type:'line'});
   }
+  if (sumEl) sumEl.innerHTML = `<div class="chart-title">Итоги периода</div>
+    <div class="kv">${rows.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')}</div>
+    <div class="hint">Каждый день получает средний расход между двумя замерами, между которыми он лежит. Пунктир — скользящее среднее по 7 дням.</div>`;
 }
 
 // ─── IMPORT TARIFFS FROM SHEET ───────────────────────────────

@@ -179,9 +179,15 @@ function metersBlock() {
     if (!s.length) return '';
     const last = s[s.length - 1], prev = s.length > 1 ? s[s.length - 2] : null, cfg = TYPES[t];
     let rate = '';
-    if (prev && !last.is_reset && last.value >= prev.value) {
-      const d = daysBetween(prev.date, last.date);
-      if (d > 0 && last.value > prev.value) rate = ` · ${fmtN((last.value - prev.value) / d, cfg.dec + 1)} ${cfg.unit}/дн.`;
+    // темп считаем от замера не ближе 12 часов назад: при нескольких замерах в день иначе выйдет шум
+    let ref = null;
+    for (let j = s.length - 2; j >= 0; j--) {
+      if (s[j + 1].is_reset) break;
+      if (daysBetweenR(s[j], last) >= 0.5) { ref = s[j]; break; }
+    }
+    if (ref && last.value > ref.value) {
+      const d = daysBetweenR(ref, last);
+      rate = ` · ${fmtN((last.value - ref.value) / d, cfg.dec + 1)} ${cfg.unit}/дн.`;
     }
     return `<div class="row"><span class="dot" style="background:${typeColor(t)}"></span>
       <div class="row-main"><div class="row-title" style="font-size:var(--fs-sub)">${cfg.room ? cfg.room : typeName(t)}${cfg.room ? ` <span class="row-k">×${cfg.factor}</span>` : ''}</div>
@@ -229,7 +235,7 @@ function renderHistory() {
   }
 
   for (const date of shown) {
-    const g = groups.get(date).sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type) || a.id - b.id);
+    const g = groups.get(date).sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type) || wallMs(a) - wallMs(b) || a.id - b.id);
     const cost = g.reduce((a, r) => a + (r.cost || 0), 0);
     const d = new Date(date + 'T00:00:00');
     const rel = Math.round(daysBetween(date, localISO()));
@@ -245,14 +251,15 @@ function historyRow(r) {
   const cfg = TYPES[r.type], dec = cfg.dec;
   let sub, pill = '';
   if (r.is_reset) sub = 'замена счётчика';
-  else if (r.delta !== null) sub = `+${fmtN(r.delta, dec)} ${cfg.unit}` + (r.days ? ` · ${r.days} дн.` : '');
-  else if (r.days === null) sub = 'первое показание';
-  else { sub = r.days === 0 ? 'вторая запись за дату' : 'значение упало'; pill = '<span class="pill warn">проверить</span>'; }
+  else if (r.delta !== null) sub = `+${fmtN(r.delta, dec)} ${cfg.unit}` + (r.span > 0 ? ` · ${fmtSpan(r.span)}` : '');
+  else if (r.span === null) sub = 'первое показание';
+  else { sub = r.span === 0 ? 'две записи на одно время' : 'значение упало'; pill = '<span class="pill warn">проверить</span>'; }
+  const hm = hmOf(r);
   return `<div class="swipe" data-id="${r.id}">
     <div class="swipe-act" onclick="deleteReadingUndo(${r.id})">Удалить</div>
     <div class="swipe-fg"><button class="row" onclick="openEditReading(${r.id})">
       <span class="dot" style="background:${typeColor(r.type)}"></span>
-      <div class="row-main"><div class="row-title" style="font-size:var(--fs-sub)">${typeName(r.type)}</div><div class="row-sub">${sub} ${pill}</div></div>
+      <div class="row-main"><div class="row-title" style="font-size:var(--fs-sub)">${typeName(r.type)}${hm ? ` <span class="row-k">${hm}</span>` : ''}</div><div class="row-sub">${sub} ${pill}</div></div>
       <div class="row-end"><b>${fmtN(r.value, dec)} <small>${cfg.unit}</small></b>${r.cost != null && r.cost > 0 ? `<span>${fmtE(r.cost)}</span>` : ''}</div>
     </button></div></div>`;
 }

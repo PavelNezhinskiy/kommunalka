@@ -263,14 +263,14 @@ button.row:active,.row.tap:active{background:var(--surface2)}
 .chip.active .dot{box-shadow:0 0 0 1.5px var(--on-accent)}
 
 /* прежние кнопки периодов/видов (аналитика) */
-.pp,.dp,.ym{flex:none;min-height:32px;padding:0 13px;border-radius:var(--r-chip);font-size:var(--fs-cap);font-weight:500;background:var(--surface2);color:var(--text)}
-.pp.active,.dp.active,.ym.active{background:var(--accent);color:var(--on-accent)}
+.pp,.dp,.ym,.mm{flex:none;min-height:32px;padding:0 13px;border-radius:var(--r-chip);font-size:var(--fs-cap);font-weight:500;background:var(--surface2);color:var(--text)}
+.pp.active,.dp.active,.ym.active,.mm.active{background:var(--accent);color:var(--on-accent)}
 .period-btns{display:flex;gap:6px;flex-wrap:wrap}
 
 /* ── Поля ──────────────────────────────────────────────────────── */
 .fg{display:flex;flex-direction:column;gap:6px}
 .fg label,.lbl{font-size:var(--fs-cap);font-weight:600;color:var(--text2);padding-left:2px}
-input[type=text],input[type=number],input[type=date],input[type=email],input[type=password],input[type=url],select,textarea,.select{
+input[type=text],input[type=number],input[type=date],input[type=time],input[type=email],input[type=password],input[type=url],select,textarea,.select{
   width:100%;min-height:var(--tap);padding:10px 14px;border-radius:var(--r-ctl);
   background:var(--surface2);border:1.5px solid transparent;
   font-size:16px;color:var(--text);outline:none;appearance:none;-webkit-appearance:none;
@@ -283,7 +283,7 @@ select,.select{
 textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px}
 input:focus,select:focus,textarea:focus{border-color:var(--accent);background:var(--surface)}
 input::placeholder,textarea::placeholder{color:var(--text3)}
-input[type=date]{min-height:var(--tap)}
+input[type=date],input[type=time]{min-height:var(--tap)}
 .inline-select{width:auto;min-height:34px;padding:4px 32px 4px 12px;font-size:var(--fs-sub);border-radius:var(--r-chip)}
 
 /* переключатель */
@@ -389,7 +389,7 @@ input[type=date]{min-height:var(--tap)}
 
 .datebar{display:flex;gap:8px;margin:4px 0 18px}
 .datebar .chip{position:relative;overflow:hidden}
-.datebar input[type=date]{position:absolute;inset:0;opacity:0;width:100%;height:100%;min-height:0;padding:0;cursor:pointer}
+.datebar input[type=date],.datebar input[type=time]{position:absolute;inset:0;opacity:0;width:100%;height:100%;min-height:0;padding:0;cursor:pointer}
 
 .egroup{margin-top:20px}
 .egroup-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 4px 8px;min-height:30px}
@@ -611,9 +611,9 @@ details.how[open] summary svg{transform:rotate(180deg)}
 :root[data-platform=android] .chip{background:transparent;box-shadow:inset 0 0 0 1px var(--line);min-height:32px}
 :root[data-platform=android] .chip.active{background:var(--tonal);color:var(--on-tonal);box-shadow:none}
 :root[data-platform=android] .chip .dot,:root[data-platform=android] .chip.active .dot{box-shadow:none}
-:root[data-platform=android] .pp,:root[data-platform=android] .dp,:root[data-platform=android] .ym{background:transparent;box-shadow:inset 0 0 0 1px var(--line);border-radius:10px}
-:root[data-platform=android] .pp.active,:root[data-platform=android] .dp.active,:root[data-platform=android] .ym.active{background:var(--tonal);color:var(--on-tonal);box-shadow:none}
-:root[data-platform=android] input[type=text],:root[data-platform=android] input[type=number],:root[data-platform=android] input[type=date],:root[data-platform=android] input[type=email],:root[data-platform=android] input[type=password],:root[data-platform=android] input[type=url],:root[data-platform=android] select,:root[data-platform=android] textarea{
+:root[data-platform=android] .pp,:root[data-platform=android] .dp,:root[data-platform=android] .ym,:root[data-platform=android] .mm{background:transparent;box-shadow:inset 0 0 0 1px var(--line);border-radius:10px}
+:root[data-platform=android] .pp.active,:root[data-platform=android] .dp.active,:root[data-platform=android] .ym.active,:root[data-platform=android] .mm.active{background:var(--tonal);color:var(--on-tonal);box-shadow:none}
+:root[data-platform=android] input[type=text],:root[data-platform=android] input[type=number],:root[data-platform=android] input[type=date],:root[data-platform=android] input[type=time],:root[data-platform=android] input[type=email],:root[data-platform=android] input[type=password],:root[data-platform=android] input[type=url],:root[data-platform=android] select,:root[data-platform=android] textarea{
   border-radius:12px 12px 4px 4px;border-bottom:2px solid var(--text3);background:var(--surface2);
 }
 :root[data-platform=android] input:focus,:root[data-platform=android] select:focus,:root[data-platform=android] textarea:focus{border-color:transparent;border-bottom-color:var(--accent);background:var(--surface2)}
@@ -645,3 +645,16 @@ details.how[open] summary svg{transform:rotate(180deg)}
 
 html.locked{overflow:hidden}
 .overlay{top:0;left:0;right:0;bottom:auto;height:100%;inset:auto;top:0;left:0;right:0;height:100%}
+
+/* Карточки «год к году» по месяцам */
+.mcard{background:var(--surface);border-radius:var(--r-card);padding:14px 16px;margin-bottom:10px}
+.mcard.total{box-shadow:inset 0 0 0 1.5px var(--surface3)}
+.mcard-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
+.mcard-head b{font-size:var(--fs-body);font-weight:600}
+.mc-row{display:grid;grid-template-columns:minmax(0,1.6fr) repeat(3,minmax(0,1fr));gap:6px;align-items:center;padding:8px 0;border-top:1px solid var(--line);font-size:var(--fs-sub)}
+.mc-row > span:nth-child(n+2){text-align:right;font-variant-numeric:tabular-nums}
+.mc-hdr{border-top:none;padding:0 0 4px;color:var(--text2);font-size:var(--fs-cap);font-weight:600}
+.mc-name{display:flex;align-items:center;gap:8px;min-width:0}
+.mc-name i{width:8px;height:8px;border-radius:50%;flex:none}
+.mc-name em{font-style:normal;display:flex;flex-direction:column;line-height:1.2;min-width:0}
+.mc-name small{color:var(--text2);font-size:var(--fs-cap)}
