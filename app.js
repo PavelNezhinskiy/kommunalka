@@ -1000,7 +1000,7 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
         }},
         todayLine:{at:opts.today??null},
         tooltip:{mode:'index', intersect:false,
-          callbacks: opts.tooltipCb ? {label: opts.tooltipCb} : undefined}
+          callbacks: (opts.tooltipCb || opts.tooltipTitle) ? {...(opts.tooltipCb ? {label: opts.tooltipCb} : {}), ...(opts.tooltipTitle ? {title: opts.tooltipTitle} : {})} : undefined}
       },
       scales:{
         x:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10},
@@ -1890,26 +1890,44 @@ function renderDailyView() {
     return n >= 3 ? round(sm / n) : null;
   });
 
-  let prevVals = null;
+  // 7-дневное скользящее среднее для произвольного ряда
+  const smooth = arr => arr.map((_, i) => {
+    let sm = 0, n = 0;
+    for (let j = i - 3; j <= i + 3; j++) { const v = arr[j]; if (v != null) { sm += v; n++; } }
+    return n >= 3 ? round(sm / n) : null;
+  });
+  const shiftYear = d => { const x = new Date(d); x.setUTCFullYear(x.getUTCFullYear() - 1); return x.getTime(); };
+
+  let prevVals = null, prevMa = null;
   if (dailyCompare) {
-    prevVals = range.map(d => {
-      const x = new Date(d); x.setUTCFullYear(x.getUTCFullYear() - 1);
-      return full.has(x.getTime()) ? full.get(x.getTime()) : null;
-    });
+    prevVals = range.map(d => { const t = shiftYear(d); return full.has(t) ? full.get(t) : null; });
+    prevMa = smooth(prevVals);
   }
 
+  // подписи периодов: «2026» или «2025–2026» — сразу видно, какая линия какого года
+  const yearsOf = (a, b) => { const ya = new Date(a).getUTCFullYear(), yb = new Date(b).getUTCFullYear(); return ya === yb ? `${ya}` : `${ya}–${yb}`; };
+  const curName = yearsOf(range[0], range[range.length - 1]);
+  const prevName = yearsOf(shiftYear(range[0]), shiftYear(range[range.length - 1]));
+
   const T = chartTheme();
+  const PREV = '#9a8cf0';       // другой оттенок, чтобы линия прошлого года не сливалась с текущей
   const datasets = [
-    { type:'line', label:'В день', data: vals.map(round), borderColor: meta.color, backgroundColor: meta.color + '33',
-      borderWidth: 1.5, pointRadius: 0, fill: true, stepped: 'middle', spanGaps: false },
-    { type:'line', label:'Скользящее среднее, 7 дн.', data: ma, borderColor: T.text, borderWidth: 1.5, borderDash: [5, 4],
-      pointRadius: 0, fill: false, tension: 0.3, spanGaps: false },
+    { type:'line', label: dailyCompare ? curName : 'В день', data: vals.map(round), borderColor: meta.color, backgroundColor: meta.color + '33',
+      borderWidth: dailyCompare ? 2 : 1.5, pointRadius: 0, fill: !dailyCompare, stepped: 'middle', spanGaps: false, order: 1 },
+    { type:'line', label: dailyCompare ? `${curName}, среднее 7 дн.` : 'Скользящее среднее, 7 дн.', data: ma, borderColor: dailyCompare ? meta.color : T.text,
+      borderWidth: 1.5, borderDash: [5, 4], pointRadius: 0, fill: false, tension: 0.3, spanGaps: false, order: 1 },
   ];
-  if (prevVals) datasets.push({ type:'line', label:'Год назад', data: prevVals.map(round), borderColor: meta.color + '88',
-    borderWidth: 1.2, pointRadius: 0, fill: false, stepped: 'middle', spanGaps: false });
+  if (prevVals) datasets.push(
+    { type:'line', label: prevName, data: prevVals.map(round), borderColor: PREV + 'cc', borderWidth: 2,
+      pointRadius: 0, fill: false, stepped: 'middle', spanGaps: false, order: 2 },
+    { type:'line', label: `${prevName}, среднее 7 дн.`, data: prevMa, borderColor: PREV, borderWidth: 1.5, borderDash: [5, 4],
+      pointRadius: 0, fill: false, tension: 0.3, spanGaps: false, order: 2 });
   const todayIdx = (() => { const i = (dayMs(localISO()) - first) / DAY_MS; return i >= 0 && i <= range.length - 1 ? i : null; })();
   makeChart('chart-daily', range.map(lbl), datasets, meta.unit,
-    { stacked:false, type:'line', maxTicks:7, zero:true, today:todayIdx, tooltipCb: c => `${c.dataset.label}: ${fmtN(c.parsed.y, meta.dec)} ${unitBase}` });
+    { stacked:false, type:'line', maxTicks:7, zero:true, today:todayIdx,
+      tooltipCb: c => c.parsed.y == null ? null : `${c.dataset.label}: ${fmtN(c.parsed.y, meta.dec)} ${unitBase}`,
+      // в сравнении в заголовке подсказки — обе даты: «16.12.26 · год назад 16.12.25»
+      tooltipTitle: dailyCompare ? items => { const d = range[items[0].dataIndex]; return `${lbl(d)} · год назад ${lbl(shiftYear(d))}`; } : null });
 
   // отопление: те же сутки по комнатам (показания распределителей, без коэффициентов)
   if (sel === 'heating') {
