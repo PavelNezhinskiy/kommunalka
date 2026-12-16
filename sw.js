@@ -1,6 +1,6 @@
 // Коммуналка — service worker
 // Оболочка приложения кэшируется, данные (Supabase) всегда идут из сети.
-const VERSION = 'kom-v5';
+const VERSION = 'kom-v7';
 const SHELL = [
   '/',
   '/index.html',
