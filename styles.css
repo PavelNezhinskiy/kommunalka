@@ -670,3 +670,8 @@ html.locked{overflow:hidden}
 .pv-hdr{border-top:none;padding:0 0 4px;color:var(--text2);font-size:var(--fs-cap);font-weight:600}
 .pv-sum{border-top:1.5px solid var(--surface3);font-weight:600}
 .pv .hint{margin-top:10px}
+.mc-toggle{cursor:pointer}
+.mc-toggle .chev{margin-left:auto;color:var(--text2);font-size:18px;line-height:1;transition:transform .15s}
+.mc-toggle .chev.open{transform:rotate(90deg)}
+.mc-sub,.pv-sub{font-size:var(--fs-cap);color:var(--text2)}
+.mc-sub .mc-name,.pv-sub .mc-name{padding-left:16px}
