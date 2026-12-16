@@ -877,6 +877,7 @@ let analyticsView = 'monthly';
 let yoyMode = 'full';       // 'full' | 'ytd'
 let yoyMonth = 'total';     // 'total' или '01'..'12' — какой месяц показан в карточке
 const MONTH_FULL = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+const yoyOpen = { w:false, h:false };   // раскрыты ли комнаты у воды и отопления
 let _yoy = null;            // данные для карточки, чтобы переключать месяц без перерисовки графиков
 let dailyPeriod = 6;        // months for daily view
 let dailyCompare = false;   // наложить тот же период год назад
@@ -955,7 +956,8 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
     options:{
       responsive:true, maintainAspectRatio:false,
       plugins:{
-        legend:{labels:{color:chartTheme().text,font:{size:11},boxWidth:10,usePointStyle:true}},
+        legend:{labels:{color:chartTheme().text,font:{size:11},boxWidth:10,usePointStyle:true,
+          filter:(item,data)=>!data.datasets[item.datasetIndex].hideLegend}},
         tooltip:{mode:'index', intersect:false,
           callbacks: opts.tooltipCb ? {label: opts.tooltipCb} : undefined}
       },
@@ -1149,19 +1151,31 @@ function renderYoY(all) {
     {label:y2, data:activeMos.map(m=>+gm(all.elec,y2,m,'cons').toFixed(0)), backgroundColor:'rgba(245,158,11,.25)',borderColor:'#e0a82e', borderWidth:1, borderRadius:3},
   ],'кВт·ч',{stacked:false});
 
-  // Water
-  const w1 = activeMos.map(m=>+(gm(all.bath,y1,m,'cons')+gm(all.kitch,y1,m,'cons')).toFixed(2));
-  const w2 = activeMos.map(m=>+(gm(all.bath,y2,m,'cons')+gm(all.kitch,y2,m,'cons')).toFixed(2));
-  makeChart('yoy-water', chartLabels, [
-    {label:y1, data:w1, backgroundColor:'rgba(59,130,246,.8)', borderColor:'#4a9fd8', borderWidth:1, borderRadius:3},
-    {label:y2, data:w2, backgroundColor:'rgba(59,130,246,.25)',borderColor:'#4a9fd8', borderWidth:1, borderRadius:3},
-  ],'м³',{stacked:false});
+  // Вода и отопление — столбики по комнатам: слева год y1, справа y2 (две стопки в каждом месяце)
+  const rooms = Object.fromEntries(HEATING_TYPES.map(t => [t, getMonthlyType(t, 0)]));
+  const stackedByRoom = (series, dec) => {
+    const ds = [];
+    for (const [year, solid] of [[y1, true], [y2, false]])
+      for (const r of series)
+        ds.push({ label:r.name, year, stack:year, hideLegend:!solid,
+          data: activeMos.map(m => +r.get(`${year}-${m}`).toFixed(dec)),
+          backgroundColor: r.color + (solid ? 'cc' : '55'), borderColor: r.color, borderWidth:1 });
+    return ds;
+  };
+  const roomTip = dec => c => c.parsed.y > 0 ? `${c.dataset.label} · ${c.dataset.year}: ${fmtN(c.parsed.y, dec)}` : null;
+  const setT = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  setT('yoy-water-title', `Вода, м³ · слева ${y1}, справа ${y2}`);
+  setT('yoy-heat-title',  `Отопление, взв. ед. · слева ${y1}, справа ${y2}`);
 
-  // Heating
-  makeChart('yoy-heat', chartLabels, [
-    {label:y1, data:activeMos.map(m=>+gm(all.heat,y1,m,'cons').toFixed(1)), backgroundColor:'rgba(239,68,68,.8)', borderColor:'#d4553f', borderWidth:1, borderRadius:3},
-    {label:y2, data:activeMos.map(m=>+gm(all.heat,y2,m,'cons').toFixed(1)), backgroundColor:'rgba(239,68,68,.25)',borderColor:'#d4553f', borderWidth:1, borderRadius:3},
-  ],'взв.ед',{stacked:false});
+  makeChart('yoy-water', chartLabels, stackedByRoom([
+    { name:'Ванная', color:'#4a9fd8', get:k => all.bath[k]?.cons||0 },
+    { name:'Кухня',  color:'#3fa98a', get:k => all.kitch[k]?.cons||0 },
+  ], 2), 'м³', { tooltipCb: roomTip(2) });
+
+  makeChart('yoy-heat', chartLabels, stackedByRoom(HEATING_TYPES.map(t => ({
+    name: TYPES[t].room, color: resolveColor(ROOM_COLORS[t]),
+    get: k => (rooms[t][k]?.cons||0) * TYPES[t].factor,
+  })), 1), 'взв.ед', { tooltipCb: roomTip(1) });
 
   // Cost
   const cost1 = activeMos.map(m=>{ const k=`${y1}-${m}`; return monthTotalCost(k,all); });
@@ -1192,7 +1206,7 @@ function renderYoY(all) {
       comparable: has1 && has2 && !part1 && !part2,
       e:[e1,e2], w:[w1,w2], h:[h1,h2], c:[c1,c2] });
   });
-  _yoy = { all, y1, y2, recs, head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
+  _yoy = { all, y1, y2, recs, rooms, head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
   if (yoyMonth !== 'total' && !recs.some(r => r.mo === yoyMonth)) yoyMonth = 'total';
   drawYoyCards();
 }
@@ -1201,19 +1215,25 @@ function renderYoY(all) {
 // По каждой категории и месяцу: объём = Δрасход × цена прошлого года,
 // цена = Δ средней цены × расход этого года; вместе с постоянной платой
 // это ровно разница расходов — ничего не теряется.
-function priceVolume(recs, all) {
+function priceVolume(recs, all, rooms) {
+  const roomGet = t => k => ({ cons: (rooms[t][k]?.cons||0) * TYPES[t].factor, cost: rooms[t][k]?.cost||0 });
   const cats = [
-    { name:'Электричество', color:'var(--elec)', tariff:'electricity',
-      get: k => ({ cons: all.elec[k]?.cons||0, cost: all.elec[k]?.cost||0 }) },
-    { name:'Вода', color:'var(--bath)', tariff:'water',
-      get: k => ({ cons: (all.bath[k]?.cons||0)+(all.kitch[k]?.cons||0), cost: (all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0) }) },
-    { name:'Отопление', color:'var(--heat)', tariff:'heating',
-      get: k => ({ cons: all.heat[k]?.cons||0, cost: all.heat[k]?.cost||0 }) },
+    { id:'e', name:'Электричество', color:'var(--elec)', tariff:'electricity',
+      get: k => ({ cons: all.elec[k]?.cons||0, cost: all.elec[k]?.cost||0 }), kids: [] },
+    { id:'w', name:'Вода', color:'var(--bath)', tariff:'water',
+      get: k => ({ cons: (all.bath[k]?.cons||0)+(all.kitch[k]?.cons||0), cost: (all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0) }),
+      kids: [
+        { name:'Ванная', get: k => ({ cons: all.bath[k]?.cons||0,  cost: all.bath[k]?.cost||0 }) },
+        { name:'Кухня',  get: k => ({ cons: all.kitch[k]?.cons||0, cost: all.kitch[k]?.cost||0 }) },
+      ] },
+    { id:'h', name:'Отопление', color:'var(--heat)', tariff:'heating',
+      get: k => ({ cons: all.heat[k]?.cons||0, cost: all.heat[k]?.cost||0 }),
+      kids: HEATING_TYPES.map(t => ({ name: TYPES[t].room, get: roomGet(t) })) },
   ];
-  const rows = cats.map(c => {
-    let vol = 0, price = 0, fix = 0;
+  const split = get => {
+    let vol = 0, price = 0;
     for (const r of recs) {
-      const a = c.get(r.k1), b = c.get(r.k2);
+      const a = get(r.k1), b = get(r.k2);
       if (a.cons > 0 && b.cons > 0) {
         const pa = a.cost / a.cons, pb = b.cost / b.cons;
         vol   += (a.cons - b.cons) * pb;
@@ -1221,21 +1241,32 @@ function priceVolume(recs, all) {
       } else {
         vol += a.cost - b.cost;               // расход есть только в одном году — это объём
       }
-      fix += monthFixed(c.tariff, r.k1) - monthFixed(c.tariff, r.k2);
     }
-    return { name:c.name, color:c.color, vol, price, fix, total: vol + price + fix };
+    return { vol, price };
+  };
+  const rows = cats.map(c => {
+    const { vol, price } = split(c.get);
+    let fix = 0;
+    for (const r of recs) fix += monthFixed(c.tariff, r.k1) - monthFixed(c.tariff, r.k2);
+    // по комнатам постоянной платы нет: она общая на всю категорию
+    const kids = c.kids.map(k => ({ name:k.name, ...split(k.get) }))
+      .filter(k => Math.abs(k.vol) + Math.abs(k.price) > 0.005)
+      .map(k => ({ ...k, total: k.vol + k.price }));
+    return { id:c.id, name:c.name, color:c.color, vol, price, fix, total: vol + price + fix, kids };
   });
   const sum = rows.reduce((t, r) => ({ vol:t.vol+r.vol, price:t.price+r.price, fix:t.fix+r.fix, total:t.total+r.total }),
     { vol:0, price:0, fix:0, total:0 });
   return { rows, sum };
 }
 
+function toggleYoyRooms(id) { yoyOpen[id] = !yoyOpen[id]; drawYoyCards(); }
+
 function setYoyMonth(key) { yoyMonth = key; drawYoyCards(); }
 
 function drawYoyCards() {
   const el = document.getElementById('yoy-cards');
   if (!el || !_yoy) return;
-  const { all, y1, y2, recs, head } = _yoy;
+  const { all, y1, y2, recs, head, rooms } = _yoy;
   const FULL = MONTH_FULL;
   const SHORT = ['Янв','Фев','Мар','Апр','Май','Июн','Июл','Авг','Сен','Окт','Ноя','Дек'];
   const dpct = (a,b) => (a>0 && b>0) ? (a-b)/b*100 : null;
@@ -1255,14 +1286,32 @@ function drawYoyCards() {
     for (const f of ['e','w','h','c']) { m[f][0] += r[f][0]; m[f][1] += r[f][1]; }
   }
 
+  // потребление по комнатам: те же месяцы, что и в итоге выше
+  const roomSum = get => {
+    const t = [0,0];
+    for (const r of scope) { if (!r.comparable && !sel) continue; t[0] += get(r.k1); t[1] += get(r.k2); }
+    return t;
+  };
+  const kidsOf = {
+    w: [['Ванная', k => all.bath[k]?.cons||0], ['Кухня', k => all.kitch[k]?.cons||0]],
+    h: HEATING_TYPES.map(t => [TYPES[t].room, k => (rooms[t][k]?.cons||0) * TYPES[t].factor]),
+  };
+  const chev = open => `<b class="chev${open ? ' open' : ''}">›</b>`;
   const metricRows = [
-    ['var(--elec)', 'Электричество', 'кВт·ч', 0, m.e],
-    ['var(--bath)', 'Вода',          'м³',    2, m.w],
-    ['var(--heat)', 'Отопление',     'взв. ед.', 1, m.h],
-    ['var(--text2)','Расходы',       '€',     2, m.c],
-  ].map(([color, name, unit, dec, [a,b]]) => `<div class="mc-row">
-      <span class="mc-name"><i style="background:${color}"></i><em>${name}<small>${unit}</small></em></span>
-      <span>${a ? fmtN(a,dec) : '—'}</span><span>${b ? fmtN(b,dec) : '—'}</span>${dHtml(dpct(a,b))}</div>`).join('');
+    ['e', 'var(--elec)', 'Электричество', 'кВт·ч', 0, m.e],
+    ['w', 'var(--bath)', 'Вода',          'м³',    2, m.w],
+    ['h', 'var(--heat)', 'Отопление',     'взв. ед.', 1, m.h],
+    [null,'var(--text2)','Расходы',       '€',     2, m.c],
+  ].map(([id, color, name, unit, dec, [a,b]]) => {
+    const kids = id && kidsOf[id] ? kidsOf[id].map(([n, g]) => [n, roomSum(g)]).filter(([, v]) => v[0] > 0 || v[1] > 0) : [];
+    const toggle = kids.length ? ` mc-toggle" onclick="toggleYoyRooms('${id}')` : '';
+    return `<div class="mc-row${toggle}">
+      <span class="mc-name"><i style="background:${color}"></i><em>${name}<small>${unit}</small></em>${kids.length ? chev(yoyOpen[id]) : ''}</span>
+      <span>${a ? fmtN(a,dec) : '—'}</span><span>${b ? fmtN(b,dec) : '—'}</span>${dHtml(dpct(a,b))}</div>`
+      + (kids.length && yoyOpen[id] ? kids.map(([n, [x, y]]) => `<div class="mc-row mc-sub">
+      <span class="mc-name"><em>${n}</em></span>
+      <span>${x ? fmtN(x,dec) : '—'}</span><span>${y ? fmtN(y,dec) : '—'}</span>${dHtml(dpct(x,y))}</div>`).join('') : '');
+  }).join('');
 
   // подпись карточки
   let title, tag = '';
@@ -1283,22 +1332,24 @@ function drawYoyCards() {
   let pvHtml = '';
   const pvScope = sel ? (sel.comparable ? [sel] : []) : comp;
   if (pvScope.length) {
-    const { rows, sum } = priceVolume(pvScope, all);
+    const { rows, sum } = priceVolume(pvScope, all, rooms);
     const parts = [['объём', sum.vol], ['цена', sum.price], ['постоянная плата', sum.fix]];
     const main = parts.reduce((a, b) => Math.abs(b[1]) > Math.abs(a[1]) ? b : a);
     const verdict = Math.abs(sum.total) < 0.5
       ? 'Расходы практически не изменились.'
       : `Расходы ${sum.total > 0 ? 'выросли' : 'снизились'} на ${fmtN(Math.abs(sum.total),0)} €; главный вклад — ${main[0]} (${main[1] > 0 ? '+' : '−'}${fmtN(Math.abs(main[1]),0)} €).`;
-    const line = (name, color, r, cls='') => `<div class="pv-row ${cls}">
-      <span class="mc-name">${color ? `<i style="background:${color}"></i>` : ''}<em>${name}</em></span>
-      ${eur(r.vol)}${eur(r.price)}${eur(r.fix)}<b>${eur(r.total)}</b></div>`;
+    const line = (name, color, r, cls='', toggleId=null, noFix=false) => `<div class="pv-row ${cls}${toggleId ? ' mc-toggle' : ''}"${toggleId ? ` onclick="toggleYoyRooms('${toggleId}')"` : ''}>
+      <span class="mc-name">${color ? `<i style="background:${color}"></i>` : ''}<em>${name}</em>${toggleId ? chev(yoyOpen[toggleId]) : ''}</span>
+      ${eur(r.vol)}${eur(r.price)}${noFix ? '<span class="delta-neutral">—</span>' : eur(r.fix)}<b>${eur(r.total)}</b></div>`;
+    const catLine = r => line(r.name, r.color, r, '', r.kids.length ? r.id : null)
+      + (r.kids.length && yoyOpen[r.id] ? r.kids.map(k => line(k.name, '', k, 'pv-sub', null, true)).join('') : '');
     pvHtml = `<div class="pv">
       <div class="pv-title">Что изменило расходы: ${y1} к ${y2}</div>
       <div class="pv-verdict">${verdict}</div>
       <div class="pv-row pv-hdr"><span></span><span>Объём</span><span>Цена</span><span>Пост.</span><span>Итого</span></div>
-      ${rows.map(r => line(r.name, r.color, r)).join('')}
+      ${rows.map(catLine).join('')}
       ${line('Всего', '', sum, 'pv-sum')}
-      <div class="hint">Объём — сколько вы потребили по прошлогодним ценам. Цена — на сколько изменился тариф при нынешнем потреблении. Пост. — изменение постоянной платы. Положительное значение — вы заплатили больше.</div>
+      <div class="hint">Объём — сколько вы потребили по прошлогодним ценам. Цена — на сколько изменился тариф при нынешнем потреблении. Пост. — изменение постоянной платы (общая на категорию, по комнатам не делится). Положительное значение — вы заплатили больше.</div>
     </div>`;
   } else if (sel && !sel.comparable && sel.has1 && sel.has2) {
     pvHtml = `<div class="pv"><div class="hint">Месяц неполный — разложение на цену и объём доступно только для полных месяцев, смотрите «Итого».</div></div>`;
@@ -1479,6 +1530,7 @@ function renderHeatingRooms(keys, roomMonthly) {
 
   const totalUnits = rows.reduce((a,r)=>a+r.units,0);
   const totalCost  = rows.reduce((a,r)=>a+r.cost,0);
+  const fixedTotal = keys.reduce((a,k)=>a+monthFixed('heating',k),0);   // постоянная плата за месяцы периода
   if (totalUnits <= 0) {
     el.innerHTML = `<div class="chart-card"><div class="chart-title">Отопление по комнатам</div>
       <div class="empty">За выбранный период расхода не было</div></div>`;
@@ -1508,9 +1560,15 @@ function renderHeatingRooms(keys, roomMonthly) {
         <span class="muted">${fmtN(totalUnits,0)} взв.ед · ${fmtE(totalCost)}</span>
       </div>
       <div class="list flat">${body}</div>
+      <div class="kv">
+        <div><span>По показаниям (сумма по комнатам)</span><b>${fmtE(totalCost)}</b></div>
+        <div><span>Постоянная плата за период</span><b>${fmtE(fixedTotal)}</b></div>
+        <div><span>Всего за отопление</span><b>${fmtE(totalCost + fixedTotal)}</b></div>
+      </div>
       <div class="hint" style="margin-top:10px">
-        «Снято» — показание распределителя. «Взвешенные» — после умножения на коэффициент комнаты,
-        именно по ним считается счёт.
+        Суммы у комнат — только переменная часть, по показаниям. Постоянная плата общая на всю квартиру
+        и по комнатам не делится. «Снято» — показание распределителя; «взвешенные» — после умножения
+        на коэффициент комнаты, именно по ним считается счёт.
       </div>
     </div>`;
 }
