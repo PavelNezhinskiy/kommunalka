@@ -972,6 +972,35 @@ const todayLinePlugin = {
   },
 };
 
+// Черточка на столбике более полного года: где он был к тому же числу, что и неполный год.
+// Сам столбик — месяц целиком; сравнивать с неполным соседом нужно по черточке.
+// ticks: [{idx, year, value}] — idx месяца, год столбика, значение «к тому же числу».
+const periodTickPlugin = {
+  id: 'periodTick',
+  afterDatasetsDraw(chart, _args, opt) {
+    if (!opt || !opt.ticks || !opt.ticks.length) return;
+    const ys = chart.scales.y, c = chart.ctx, ds = chart.data.datasets;
+    for (const t of opt.ticks) {
+      // любой видимый набор этого года (у стопок по комнатам их несколько, ширина одна)
+      const di = ds.findIndex((d, k) => String(d.year ?? d.label) === String(t.year) && chart.isDatasetVisible(k));
+      if (di < 0) continue;
+      const el = chart.getDatasetMeta(di).data[t.idx];
+      if (!el) continue;
+      const { x, width } = el.getProps(['x', 'width'], true);
+      const y = ys.getPixelForValue(t.value);
+      if (!isFinite(x) || !isFinite(y) || y < chart.chartArea.top - 1) continue;
+      const half = (width || 12) / 2 + 3;
+      c.save();
+      c.lineCap = 'round';
+      c.strokeStyle = 'rgba(0,0,0,.55)'; c.lineWidth = 5;                 // контур, чтобы читалась на любом фоне
+      c.beginPath(); c.moveTo(x - half, y); c.lineTo(x + half, y); c.stroke();
+      c.strokeStyle = chartTheme().text; c.lineWidth = 2.5;
+      c.beginPath(); c.moveTo(x - half, y); c.lineTo(x + half, y); c.stroke();
+      c.restore();
+    }
+  },
+};
+
 function makeChart(id, labels, datasets, yLabel, opts={}) {
   if(charts[id]){ charts[id].destroy(); delete charts[id]; }
   if(opts.partialIdx && opts.partialIdx.length){
@@ -985,7 +1014,7 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
   const ctx = el.getContext('2d');
   charts[id] = new Chart(ctx,{
     type: opts.type||'bar',
-    plugins:[todayLinePlugin],
+    plugins:[todayLinePlugin, periodTickPlugin],
     data:{labels, datasets},
     options:{
       responsive:true, maintainAspectRatio:false,
@@ -999,8 +1028,9 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
           ch.update();
         }},
         todayLine:{at:opts.today??null},
+        periodTick:{ticks:opts.periodTicks||null},
         tooltip:{mode:'index', intersect:false,
-          callbacks: (opts.tooltipCb || opts.tooltipTitle) ? {...(opts.tooltipCb ? {label: opts.tooltipCb} : {}), ...(opts.tooltipTitle ? {title: opts.tooltipTitle} : {})} : undefined}
+          callbacks: (opts.tooltipCb || opts.tooltipTitle || opts.tooltipExtra) ? {...(opts.tooltipCb ? {label: opts.tooltipCb} : {}), ...(opts.tooltipTitle ? {title: opts.tooltipTitle} : {}), ...(opts.tooltipExtra ? {afterBody: opts.tooltipExtra} : {})} : undefined}
       },
       scales:{
         x:{grid:{color:chartTheme().grid},ticks:{color:chartTheme().text,font:{size:10},
@@ -1186,18 +1216,25 @@ function renderYoY(all) {
 
   const chartLabels = MLABELS.slice(0, curMoIdx+1);
 
-  // позиция «сегодня» — только если среди сравниваемых лет есть текущий
-  const nowD = new Date();
-  const todayAt = ((y1 === String(nowD.getFullYear()) || y2 === String(nowD.getFullYear())) && nowD.getMonth() < activeMos.length)
-    ? nowD.getMonth() - 0.5 + (nowD.getDate() - 0.5) / new Date(nowD.getFullYear(), nowD.getMonth() + 1, 0).getDate() : null;
+  // rooms и _yoy нужны до графиков: по ним считаются черточки «к тому же числу»
+  const rooms = Object.fromEntries(HEATING_TYPES.map(t => [t, getMonthlyType(t, 0)]));
+  _yoy = { all, rooms, y1, y2, activeMos, maps:null,
+    head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
+  const periodTicks = yoyPeriodTicks();
+  _yoy.ticksShown = Object.keys(periodTicks).length > 0;
+  // черточки одной метрики и строка в подсказке («2025 к 15 дек: 208 €»)
+  const ticksOf = f => Object.entries(periodTicks).filter(([, t]) => t[f] > 0).map(([i, t]) => ({ idx:+i, year:t.year, value:t[f] }));
+  const tickNote = (f, dec, unit) => items => {
+    const t = periodTicks[items[0]?.dataIndex];
+    return t ? [`${t.year} к ${t.upto} ${MONTH_GEN[t.i]}: ${fmtN(t[f], dec)} ${unit}`] : [];
+  };
   // Electricity
   makeChart('yoy-elec', chartLabels, [
     {label:y1, data:activeMos.map(m=>+gm(all.elec,y1,m,'cons').toFixed(0)), backgroundColor:'rgba(245,158,11,.8)', borderColor:'#e0a82e', borderWidth:1, borderRadius:3},
     {label:y2, data:activeMos.map(m=>+gm(all.elec,y2,m,'cons').toFixed(0)), backgroundColor:'rgba(245,158,11,.25)',borderColor:'#e0a82e', borderWidth:1, borderRadius:3},
-  ],'кВт·ч',{stacked:false, today:todayAt});
+  ],'кВт·ч',{stacked:false, periodTicks:ticksOf('e'), tooltipExtra:tickNote('e',0,'кВт·ч')});
 
   // Вода и отопление — столбики по комнатам: слева год y1, справа y2 (две стопки в каждом месяце)
-  const rooms = Object.fromEntries(HEATING_TYPES.map(t => [t, getMonthlyType(t, 0)]));
   const stackedByRoom = (series, dec) => {
     const ds = [];
     for (const [year, solid] of [[y1, true], [y2, false]])
@@ -1215,12 +1252,12 @@ function renderYoY(all) {
   makeChart('yoy-water', chartLabels, stackedByRoom([
     { name:'Ванная', color:'#4a9fd8', get:k => all.bath[k]?.cons||0 },
     { name:'Кухня',  color:'#3fa98a', get:k => all.kitch[k]?.cons||0 },
-  ], 2), 'м³', { tooltipCb: roomTip(2), today:todayAt });
+  ], 2), 'м³', { tooltipCb: roomTip(2), periodTicks:ticksOf('w'), tooltipExtra:tickNote('w',2,'м³') });
 
   makeChart('yoy-heat', chartLabels, stackedByRoom(HEATING_TYPES.map(t => ({
     name: TYPES[t].room, color: resolveColor(ROOM_COLORS[t]),
     get: k => (rooms[t][k]?.cons||0) * TYPES[t].factor,
-  })), 1), 'взв.ед', { tooltipCb: roomTip(1), today:todayAt });
+  })), 1), 'взв.ед', { tooltipCb: roomTip(1), periodTicks:ticksOf('h'), tooltipExtra:tickNote('h',1,'взв.ед') });
 
   // Cost
   const cost1 = activeMos.map(m=>{ const k=`${y1}-${m}`; return monthTotalCost(k,all); });
@@ -1228,11 +1265,9 @@ function renderYoY(all) {
   makeChart('yoy-cost', chartLabels, [
     {label:y1, data:cost1, backgroundColor:'rgba(34,197,94,.8)', borderColor:'#22c55e', borderWidth:1, borderRadius:3},
     {label:y2, data:cost2, backgroundColor:'rgba(34,197,94,.25)',borderColor:'#22c55e', borderWidth:1, borderRadius:3},
-  ],'€',{stacked:false, today:todayAt});
+  ],'€',{stacked:false, periodTicks:ticksOf('c'), tooltipExtra:tickNote('c',0,'€')});
 
   // Одна карточка с переключателем месяцев вместо двенадцати
-  _yoy = { all, rooms, y1, y2, activeMos, maps:null, todayShown: todayAt != null,
-    head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
   yoyBuildRecs();
   if (yoyMonth !== 'total' && !_yoy.recs.some(r => r.mo === yoyMonth)) yoyMonth = 'total';
   drawYoyCards();
@@ -1275,28 +1310,61 @@ function yoySamePeriod(k1, k2) {
     }
     return 0;
   };
+  // общая верхняя граница — самое свежее показание любого счётчика в более коротком месяце;
+  // дальше у каждой категории своя граница: отопление могли снять неделей раньше света
   const N = Math.min(lastDay(ya, ma, k1), lastDay(yb, mb, k2));
   const v1 = yoyBlankV(), v2 = yoyBlankV();
+  const cut = { e:0, w:0, h:0 }, matched = { e:0, w:0, h:0 }, est = { e:0, w:0, h:0 };
   let span = 0;
   for (const t of Object.keys(TYPES)) {
     const f = TYPES[t].factor, cat = YOY_CAT[TYPES[t].tariff], kid = YOY_KID(t);
     let n = 0, a = { cons:0, cost:0 }, b = { cons:0, cost:0 };
     for (let d = 1; d <= N; d++) {
       const x = maps[t].get(Date.UTC(ya, ma - 1, d)), z = maps[t].get(Date.UTC(yb, mb - 1, d));
-      if (!x || !z) continue;
+      if (!x || !z) continue;       // нет данных хотя бы в одном году — этот день не сравниваем
       n++; a.cons += x.rate * f; a.cost += x.cost; b.cons += z.rate * f; b.cost += z.cost;
+      cut[cat] = Math.max(cut[cat], d);
+      if (x.est || z.est) est[cat]++;
     }
+    matched[cat] = Math.max(matched[cat], n);
     span = Math.max(span, n);
     for (const [v, r] of [[v1, a], [v2, b]]) {
       v[cat].cons += r.cons; v[cat].cost += r.cost;
       if (kid) v.kids[kid] = { cons: r.cons, cost: r.cost };
     }
   }
+  // постоянная плата — за дни, до которых дошла своя категория (нет данных — за весь период N)
   for (const [v, k] of [[v1, k1], [v2, k2]]) {
-    const start = `${k}-01`, end = addDaysISO(start, N);
-    for (const tt of Object.keys(YOY_CAT)) v[YOY_CAT[tt]].fix = N > 0 ? calcFixedProrated(tt, start, end) : 0;
+    const start = `${k}-01`;
+    for (const tt of Object.keys(YOY_CAT)) {
+      const c = YOY_CAT[tt], days = cut[c] || N;
+      v[c].fix = days > 0 ? calcFixedProrated(tt, start, addDaysISO(start, days)) : 0;
+    }
   }
-  return { v1, v2, N, span };
+  // доля дней, посчитанных по длинному интервалу между показаниями (оценка)
+  const estShare = Math.max(0, ...['e','w','h'].map(c => matched[c] ? est[c] / matched[c] : 0));
+  return { v1, v2, N, cut, span, estShare };
+}
+
+// Черточки для столбиков более полного года: значение за те же числа, что покрыты в неполном.
+function yoyPeriodTicks() {
+  const { all, y1, y2, activeMos } = _yoy;
+  const cov = k => Math.max(all.elec[k]?.days||0, all.bath[k]?.days||0, all.kitch[k]?.days||0, all.heat[k]?.days||0);
+  const costOf = v => v.e.cost + v.e.fix + v.w.cost + v.w.fix + v.h.cost + v.h.fix;
+  const out = {};
+  activeMos.forEach((mo, i) => {
+    const k1 = `${y1}-${mo}`, k2 = `${y2}-${mo}`;
+    const c1 = cov(k1), c2 = cov(k2);
+    if (!c1 || !c2) return;
+    const p1 = c1 < daysInMonthKey(k1) * 0.9, p2 = c2 < daysInMonthKey(k2) * 0.9;
+    if (p1 === p2) return;                      // оба полные или оба неполные — отметка не нужна
+    const sp = yoySamePeriod(k1, k2);
+    if (sp.span <= 0) return;
+    const v = p1 ? sp.v2 : sp.v1;               // значение полного года за те же числа
+    out[i] = { i, year: p1 ? y2 : y1, upto: Math.max(...Object.values(sp.cut)) || sp.N,
+      e: v.e.cons, w: v.w.cons, h: v.h.cons, c: costOf(v) };
+  });
+  return out;
 }
 
 function yoyBuildRecs() {
@@ -1311,16 +1379,17 @@ function yoyBuildRecs() {
     const dim = daysInMonthKey(k1);
     const cov1 = covOf(k1), cov2 = covOf(k2);
     const part1 = has1 && cov1 < dim * 0.9, part2 = has2 && cov2 < daysInMonthKey(k2) * 0.9;
-    let comparable = has1 && has2 && !part1 && !part2, N = dim, span = null;
+    let comparable = has1 && has2 && !part1 && !part2, N = dim, span = null, cut = null, estShare = 0, short = false;
     if (yoyBasis === 'same' && has1 && has2) {
       const sp = yoySamePeriod(k1, k2);
-      v1 = sp.v1; v2 = sp.v2; N = sp.N; span = sp.span;
+      v1 = sp.v1; v2 = sp.v2; N = sp.N; span = sp.span; cut = sp.cut; estShare = sp.estShare;
       comparable = sp.span > 0;
+      short = Math.max(...Object.values(sp.cut)) < dim;
     }
     // постоянная плата начисляется и в месяцах без показаний — такой «расход» не сравниваем
     if (!has1) v1 = yoyBlankV();
     if (!has2) v2 = yoyBlankV();
-    recs.push({ mo, i, k1, k2, dim, has1, has2, part1, part2, cov1, cov2, comparable, N, span, v1, v2 });
+    recs.push({ mo, i, k1, k2, dim, has1, has2, part1, part2, cov1, cov2, comparable, N, span, cut, estShare, short, v1, v2 });
   });
   _yoy.recs = recs;
 }
@@ -1426,8 +1495,16 @@ function drawYoyCards() {
     title = MONTH_FULL[sel.i];
     if (!sel.has1 || !sel.has2) tag = `<span class="pill">данных нет за ${!sel.has1 ? y1 : y2}</span>`;
     else if (same) {
-      if (sel.N < sel.dim) tag = `<span class="pill warn">за ${upto(sel)} в обоих годах</span>`;
-      else if (sel.span < sel.dim * 0.9) tag = `<span class="pill warn">общих дней с данными: ${sel.span}</span>`;
+      if (sel.short) {
+        // граница у каждой категории своя: отопление могли снять раньше света
+        const names = { e:'свет', w:'вода', h:'отопление' };
+        const used = Object.keys(names).filter(c => sel.cut[c] > 0);
+        const uniq = [...new Set(used.map(c => sel.cut[c]))];
+        tag = uniq.length <= 1
+          ? `<span class="pill warn">за 1–${uniq[0]} ${MONTH_GEN[sel.i]} в обоих годах</span>`
+          : `<span class="pill warn">${used.map(c => `${names[c]} до ${sel.cut[c]}`).join(', ')} ${MONTH_GEN[sel.i]}</span>`;
+      } else if (sel.span < sel.dim * 0.9) tag = `<span class="pill warn">общих дней с данными: ${sel.span}</span>`;
+      if (sel.estShare >= 0.5) tag += `<span class="pill warn">часть дней — оценка (пропуск &gt;45 дн.)</span>`;
     } else {
       const bad = [];
       if (sel.part1) bad.push(`${y1}: ${Math.round(sel.cov1)} дн.`);
@@ -1438,7 +1515,11 @@ function drawYoyCards() {
     title = head;
     const n = comp.length;
     let extra = '';
-    if (same) { const part = comp.filter(r => r.N < r.dim).length; if (part) extra = ` · ${part} за неполный период`; }
+    if (same) {
+      const part = comp.filter(r => r.short).length, estN = comp.filter(r => r.estShare >= 0.5).length;
+      if (part) extra += ` · ${part} за неполный период`;
+      if (estN) extra += ` · ${estN} по оценке`;
+    }
     else { const skipped = recs.filter(r => r.has1 && r.has2 && !r.comparable).length; if (skipped) extra = ` · ${skipped} неполн. не вошли`; }
     tag = `<span class="pill">${n} ${plural(n,'месяц','месяца','месяцев')} в сравнении${extra}</span>`;
   }
@@ -1479,7 +1560,7 @@ function drawYoyCards() {
   const basisHint = (same
     ? 'Неполный месяц сравнивается с теми же числами другого года, поэтому его можно включать в итог.'
     : 'Неполные месяцы не входят в итог: их нельзя честно сравнить с полным.')
-    + (_yoy.todayShown ? ' ▲ на графиках выше — сегодняшний день.' : '');
+    + (_yoy.ticksShown ? ' Черточка на столбике — где был этот год к тому же числу, что и неполный; сам столбик — месяц целиком.' : '');
   el.innerHTML = `<div class="ctl-row yoy-basis">
       <span class="muted">Сравнивать</span>
       <div class="period-btns">
@@ -1563,20 +1644,16 @@ function renderAnalytics() {
   setTitle('t-heat',  `Отопление по комнатам, взв. ед.${tail}`);
   setTitle('t-cost',  `Расходы, €${tail}`);
 
-  // положение «сегодня» внутри текущего месяца на месячных графиках
-  const _n = new Date(), _curKey = `${_n.getFullYear()}-${String(_n.getMonth()+1).padStart(2,'0')}`;
-  const todayIn = ks => { const i = ks.indexOf(_curKey); return i < 0 ? null : i - 0.5 + (_n.getDate() - 0.5) / daysInMonthKey(_curKey); };
-
   makeChart('chart-elec', labels, [
     {label:'кВт·ч', data:eVals, backgroundColor:'rgba(224,168,46,.8)',borderColor:'#e0a82e',borderWidth:1,borderRadius:3},
     avgDataset('', eVals, chartTheme().text, pe),
-  ],unit('кВт·ч'),{partialIdx:pe, today:todayIn(keys)});
+  ],unit('кВт·ч'),{partialIdx:pe});
 
   makeChart('chart-water', labels, [
     {label:'Ванная', data:bVals,  backgroundColor:'rgba(74,159,216,.8)',borderColor:'#4a9fd8',borderWidth:1,borderRadius:3},
     {label:'Кухня',  data:kVals,  backgroundColor:'rgba(63,169,138,.8)',borderColor:'#3fa98a',borderWidth:1,borderRadius:3},
     avgDataset('', wVals, chartTheme().text, pw),
-  ],unit('м³'),{partialIdx:pw, today:todayIn(keys)});
+  ],unit('м³'),{partialIdx:pw});
 
   // Отопление — с разбивкой по комнатам: видно, какая комната съедает больше.
   // Счётчики поставили в ноябре 2024, поэтому пустые месяцы до первого
@@ -1600,7 +1677,7 @@ function renderAnalytics() {
     borderColor: resolveColor(ROOM_COLORS[t]), borderWidth:1, borderRadius:2, stack:'h',
   }));
   makeChart('chart-heat', hLabels,
-    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text, ph)], unit('взв.ед'), {partialIdx:ph, today:todayIn(hKeys)});
+    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text, ph)], unit('взв.ед'), {partialIdx:ph});
 
   renderHeatingRooms(hKeys, roomMonthly);
 
@@ -1627,7 +1704,7 @@ function renderAnalytics() {
     {label:'Отопление',  data:cH, backgroundColor:'rgba(212,85,63,.8)',borderColor:'#d4553f',borderWidth:1,stack:'s'},
     {label:'Отопление · фикс.', data:cHf,  backgroundColor:'rgba(212,85,63,.28)',  borderColor:'#d4553f',borderWidth:1,stack:'s'},
     avgDataset('', costTotals, chartTheme().text, pc),
-  ],perDay?'€/день':'€',{partialIdx:pc, today:todayIn(keys)});
+  ],perDay?'€/день':'€',{partialIdx:pc});
 
   const hint = document.getElementById('monthly-hint');
   const estAny = [...pe, ...pw, ...ph, ...pc].length && keys.some(k => estShare(k, [all.elec, all.bath, all.kitch, all.heat]) >= 0.5);
@@ -1637,7 +1714,6 @@ function renderAnalytics() {
       : (pe.length||pw.length||ph.length||pc.length
           ? 'Бледные столбики — месяцы с неполными данными (чаще всего текущий). В пунктирное среднее они не входят. Переключитесь на «В день», чтобы сравнивать их честно.'
           : ''),
-    keys.includes(_curKey) ? '▲ на оси — сегодняшний день.' : '',
     estAny ? 'Бледными в обоих режимах показаны и месяцы, где между показаниями больше 45 дней: расход там размазан ровно, это оценка, а не замер.' : '',
   ].filter(Boolean).join(' ');
 
@@ -1813,18 +1889,20 @@ function buildDailyMap(type) {
     const t1 = wallMs(prev), t2 = wallMs(curr), total = t2 - t1;
     if (total <= 0) continue;
     const rate = (curr.value - prev.value) / (total / DAY_MS);
+    const long = total / DAY_MS > GAP_LONG;      // расход между такими показаниями — оценка, а не замер
     for (let day = Math.floor(t1 / DAY_MS) * DAY_MS; day < t2; day += DAY_MS) {
       const part = Math.min(t2, day + DAY_MS) - Math.max(t1, day);
       if (part <= 0) continue;
-      const a = acc.get(day) || { w: 0, rate: 0, cost: 0 };
+      const a = acc.get(day) || { w: 0, rate: 0, cost: 0, lw: 0 };
       const tar = getTariffAt(cfg.tariff, isoOfMs(day));
       a.w += part; a.rate += rate * part;
+      if (long) a.lw += part;
       if (tar) a.cost += rate * cfg.factor * tar.rate * part;
       acc.set(day, a);
     }
   }
   const out = new Map();
-  for (const [day, a] of acc) out.set(day, { rate: a.rate / a.w, cost: a.cost / a.w });
+  for (const [day, a] of acc) out.set(day, { rate: a.rate / a.w, cost: a.cost / a.w, est: a.lw / a.w >= 0.5 });
   return out;
 }
 
