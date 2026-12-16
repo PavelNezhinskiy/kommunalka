@@ -875,7 +875,9 @@ function calcAvgDailyRate(type) {
 // ─── ANALYTICS ────────────────────────────────────────────────
 let analyticsView = 'monthly';
 let yoyMode = 'full';       // 'full' | 'ytd'
+let yoyBasis = 'same';       // 'same' — одинаковые числа месяца в обоих годах, 'full' — месяцы целиком
 let yoyMonth = 'total';     // 'total' или '01'..'12' — какой месяц показан в карточке
+const MONTH_GEN = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
 const MONTH_FULL = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
 const yoyOpen = { w:false, h:false };   // раскрыты ли комнаты у воды и отопления
 let _yoy = null;            // данные для карточки, чтобы переключать месяц без перерисовки графиков
@@ -939,6 +941,37 @@ function resolveColor(c) {
   return m ? getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim() || c : c;
 }
 
+// Отметка «сегодня»: at — дробный индекс категории (центр категории i = i).
+// Чтобы не мешать стопкам по комнатам, линия рисуется ПОД столбиками, слабо, а главный
+// маркер — треугольник ▲ на оси, где столбиков нет. Подпись вынесена в подсказку.
+const todayLinePlugin = {
+  id: 'todayLine',
+  _x(chart, opt) {
+    if (!opt || opt.at == null) return null;
+    const xs = chart.scales.x, a = chart.chartArea, n = chart.data.labels.length;
+    if (!xs || n < 1) return null;
+    const p0 = xs.getPixelForValue(0), step = n > 1 ? xs.getPixelForValue(1) - p0 : 0;
+    const x = p0 + opt.at * step;
+    return x < a.left - 1 || x > a.right + 1 ? null : x;
+  },
+  beforeDatasetsDraw(chart, _args, opt) {
+    const x = this._x(chart, opt); if (x == null) return;
+    const a = chart.chartArea, c = chart.ctx;
+    c.save();
+    c.strokeStyle = chartTheme().text; c.globalAlpha = .45; c.lineWidth = 1; c.setLineDash([3, 3]);
+    c.beginPath(); c.moveTo(x, a.top); c.lineTo(x, a.bottom); c.stroke();
+    c.restore();
+  },
+  afterDatasetsDraw(chart, _args, opt) {
+    const x = this._x(chart, opt); if (x == null) return;
+    const a = chart.chartArea, c = chart.ctx;
+    c.save();
+    c.fillStyle = chartTheme().text;
+    c.beginPath(); c.moveTo(x, a.bottom + 1); c.lineTo(x - 4, a.bottom + 7); c.lineTo(x + 4, a.bottom + 7); c.closePath(); c.fill();
+    c.restore();
+  },
+};
+
 function makeChart(id, labels, datasets, yLabel, opts={}) {
   if(charts[id]){ charts[id].destroy(); delete charts[id]; }
   if(opts.partialIdx && opts.partialIdx.length){
@@ -952,12 +985,20 @@ function makeChart(id, labels, datasets, yLabel, opts={}) {
   const ctx = el.getContext('2d');
   charts[id] = new Chart(ctx,{
     type: opts.type||'bar',
+    plugins:[todayLinePlugin],
     data:{labels, datasets},
     options:{
       responsive:true, maintainAspectRatio:false,
       plugins:{
         legend:{labels:{color:chartTheme().text,font:{size:11},boxWidth:10,usePointStyle:true,
-          filter:(item,data)=>!data.datasets[item.datasetIndex].hideLegend}},
+          filter:(item,data)=>!data.datasets[item.datasetIndex].hideLegend},
+        // клик по комнате скрывает её сразу в обоих годах (у каждого года свой набор данных)
+        onClick:(e,item,legend)=>{
+          const ch=legend.chart, hide=ch.isDatasetVisible(item.datasetIndex);
+          ch.data.datasets.forEach((d,i)=>{ if(d.label===item.text) ch.setDatasetVisibility(i,!hide); });
+          ch.update();
+        }},
+        todayLine:{at:opts.today??null},
         tooltip:{mode:'index', intersect:false,
           callbacks: opts.tooltipCb ? {label: opts.tooltipCb} : undefined}
       },
@@ -1145,11 +1186,15 @@ function renderYoY(all) {
 
   const chartLabels = MLABELS.slice(0, curMoIdx+1);
 
+  // позиция «сегодня» — только если среди сравниваемых лет есть текущий
+  const nowD = new Date();
+  const todayAt = ((y1 === String(nowD.getFullYear()) || y2 === String(nowD.getFullYear())) && nowD.getMonth() < activeMos.length)
+    ? nowD.getMonth() - 0.5 + (nowD.getDate() - 0.5) / new Date(nowD.getFullYear(), nowD.getMonth() + 1, 0).getDate() : null;
   // Electricity
   makeChart('yoy-elec', chartLabels, [
     {label:y1, data:activeMos.map(m=>+gm(all.elec,y1,m,'cons').toFixed(0)), backgroundColor:'rgba(245,158,11,.8)', borderColor:'#e0a82e', borderWidth:1, borderRadius:3},
     {label:y2, data:activeMos.map(m=>+gm(all.elec,y2,m,'cons').toFixed(0)), backgroundColor:'rgba(245,158,11,.25)',borderColor:'#e0a82e', borderWidth:1, borderRadius:3},
-  ],'кВт·ч',{stacked:false});
+  ],'кВт·ч',{stacked:false, today:todayAt});
 
   // Вода и отопление — столбики по комнатам: слева год y1, справа y2 (две стопки в каждом месяце)
   const rooms = Object.fromEntries(HEATING_TYPES.map(t => [t, getMonthlyType(t, 0)]));
@@ -1170,12 +1215,12 @@ function renderYoY(all) {
   makeChart('yoy-water', chartLabels, stackedByRoom([
     { name:'Ванная', color:'#4a9fd8', get:k => all.bath[k]?.cons||0 },
     { name:'Кухня',  color:'#3fa98a', get:k => all.kitch[k]?.cons||0 },
-  ], 2), 'м³', { tooltipCb: roomTip(2) });
+  ], 2), 'м³', { tooltipCb: roomTip(2), today:todayAt });
 
   makeChart('yoy-heat', chartLabels, stackedByRoom(HEATING_TYPES.map(t => ({
     name: TYPES[t].room, color: resolveColor(ROOM_COLORS[t]),
     get: k => (rooms[t][k]?.cons||0) * TYPES[t].factor,
-  })), 1), 'взв.ед', { tooltipCb: roomTip(1) });
+  })), 1), 'взв.ед', { tooltipCb: roomTip(1), today:todayAt });
 
   // Cost
   const cost1 = activeMos.map(m=>{ const k=`${y1}-${m}`; return monthTotalCost(k,all); });
@@ -1183,57 +1228,127 @@ function renderYoY(all) {
   makeChart('yoy-cost', chartLabels, [
     {label:y1, data:cost1, backgroundColor:'rgba(34,197,94,.8)', borderColor:'#22c55e', borderWidth:1, borderRadius:3},
     {label:y2, data:cost2, backgroundColor:'rgba(34,197,94,.25)',borderColor:'#22c55e', borderWidth:1, borderRadius:3},
-  ],'€',{stacked:false});
+  ],'€',{stacked:false, today:todayAt});
 
   // Одна карточка с переключателем месяцев вместо двенадцати
+  _yoy = { all, rooms, y1, y2, activeMos, maps:null, todayShown: todayAt != null,
+    head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
+  yoyBuildRecs();
+  if (yoyMonth !== 'total' && !_yoy.recs.some(r => r.mo === yoyMonth)) yoyMonth = 'total';
+  drawYoyCards();
+}
+
+// ── Значения месяца для карточки «год к году» ─────────────────
+// v = { e, w, h: {cons, cost, fix}, kids: {wb, wk, heating_*: {cons, cost}} }
+// cost — переменная часть, fix — постоянная плата; потребление отопления взвешенное.
+const YOY_CAT = { electricity:'e', water:'w', heating:'h' };
+const YOY_KID = t => t === 'water_bathroom' ? 'wb' : t === 'water_kitchen' ? 'wk' : t.startsWith('heating') ? t : null;
+function yoyBlankV() {
+  const z = () => ({ cons:0, cost:0 });
+  const kids = { wb:z(), wk:z() };
+  for (const t of HEATING_TYPES) kids[t] = z();
+  return { e:{...z(), fix:0}, w:{...z(), fix:0}, h:{...z(), fix:0}, kids };
+}
+
+// целый месяц — из помесячных данных
+function yoyFullV(k) {
+  const { all, rooms } = _yoy;
+  const v = yoyBlankV();
+  v.e = { cons: all.elec[k]?.cons||0, cost: all.elec[k]?.cost||0, fix: monthFixed('electricity', k) };
+  v.w = { cons: (all.bath[k]?.cons||0)+(all.kitch[k]?.cons||0), cost: (all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0), fix: monthFixed('water', k) };
+  v.h = { cons: all.heat[k]?.cons||0, cost: all.heat[k]?.cost||0, fix: monthFixed('heating', k) };
+  v.kids.wb = { cons: all.bath[k]?.cons||0,  cost: all.bath[k]?.cost||0 };
+  v.kids.wk = { cons: all.kitch[k]?.cons||0, cost: all.kitch[k]?.cost||0 };
+  for (const t of HEATING_TYPES) v.kids[t] = { cons: (rooms[t][k]?.cons||0) * TYPES[t].factor, cost: rooms[t][k]?.cost||0 };
+  return v;
+}
+
+// «Тот же период»: берём числа 1..N обоих лет, где N — последний день с данными в более
+// коротком месяце, и только дни, по которым есть данные в обоих годах.
+function yoySamePeriod(k1, k2) {
+  const maps = _yoy.maps || (_yoy.maps = Object.fromEntries(Object.keys(TYPES).map(t => [t, buildDailyMap(t)])));
+  const [ya, ma] = k1.split('-').map(Number), [yb, mb] = k2.split('-').map(Number);
+  const lastDay = (y, m, k) => {
+    for (let d = daysInMonthKey(k); d >= 1; d--) {
+      const ms = Date.UTC(y, m - 1, d);
+      if (Object.values(maps).some(mp => mp.has(ms))) return d;
+    }
+    return 0;
+  };
+  const N = Math.min(lastDay(ya, ma, k1), lastDay(yb, mb, k2));
+  const v1 = yoyBlankV(), v2 = yoyBlankV();
+  let span = 0;
+  for (const t of Object.keys(TYPES)) {
+    const f = TYPES[t].factor, cat = YOY_CAT[TYPES[t].tariff], kid = YOY_KID(t);
+    let n = 0, a = { cons:0, cost:0 }, b = { cons:0, cost:0 };
+    for (let d = 1; d <= N; d++) {
+      const x = maps[t].get(Date.UTC(ya, ma - 1, d)), z = maps[t].get(Date.UTC(yb, mb - 1, d));
+      if (!x || !z) continue;
+      n++; a.cons += x.rate * f; a.cost += x.cost; b.cons += z.rate * f; b.cost += z.cost;
+    }
+    span = Math.max(span, n);
+    for (const [v, r] of [[v1, a], [v2, b]]) {
+      v[cat].cons += r.cons; v[cat].cost += r.cost;
+      if (kid) v.kids[kid] = { cons: r.cons, cost: r.cost };
+    }
+  }
+  for (const [v, k] of [[v1, k1], [v2, k2]]) {
+    const start = `${k}-01`, end = addDaysISO(start, N);
+    for (const tt of Object.keys(YOY_CAT)) v[YOY_CAT[tt]].fix = N > 0 ? calcFixedProrated(tt, start, end) : 0;
+  }
+  return { v1, v2, N, span };
+}
+
+function yoyBuildRecs() {
+  const { all, y1, y2, activeMos } = _yoy;
   const covOf = k => Math.max(all.elec[k]?.days||0, all.bath[k]?.days||0, all.kitch[k]?.days||0, all.heat[k]?.days||0);
   const recs = [];
-  activeMos.forEach((mo,i)=>{
+  activeMos.forEach((mo, i) => {
     const k1 = `${y1}-${mo}`, k2 = `${y2}-${mo}`;
-    const e1=gm(all.elec,y1,mo,'cons'), e2=gm(all.elec,y2,mo,'cons');
-    const w1=gm(all.bath,y1,mo,'cons')+gm(all.kitch,y1,mo,'cons');
-    const w2=gm(all.bath,y2,mo,'cons')+gm(all.kitch,y2,mo,'cons');
-    const h1=gm(all.heat,y1,mo,'cons'), h2=gm(all.heat,y2,mo,'cons');
-    const has1 = !!(e1||w1||h1), has2 = !!(e2||w2||h2);
+    let v1 = yoyFullV(k1), v2 = yoyFullV(k2);
+    const has1 = !!(v1.e.cons || v1.w.cons || v1.h.cons), has2 = !!(v2.e.cons || v2.w.cons || v2.h.cons);
     if (!has1 && !has2) return;
-    // постоянная плата начисляется и в месяцах без показаний — такой «расход» не сравниваем
-    const c1 = has1 ? cost1[i] : 0, c2 = has2 ? cost2[i] : 0;
-    // неполный месяц нельзя честно сравнивать с полным: он не попадает в итог и в разложение
+    const dim = daysInMonthKey(k1);
     const cov1 = covOf(k1), cov2 = covOf(k2);
-    const part1 = has1 && cov1 < daysInMonthKey(k1) * 0.9;
-    const part2 = has2 && cov2 < daysInMonthKey(k2) * 0.9;
-    recs.push({ mo, i, k1, k2, has1, has2, part1, part2, cov1, cov2,
-      comparable: has1 && has2 && !part1 && !part2,
-      e:[e1,e2], w:[w1,w2], h:[h1,h2], c:[c1,c2] });
+    const part1 = has1 && cov1 < dim * 0.9, part2 = has2 && cov2 < daysInMonthKey(k2) * 0.9;
+    let comparable = has1 && has2 && !part1 && !part2, N = dim, span = null;
+    if (yoyBasis === 'same' && has1 && has2) {
+      const sp = yoySamePeriod(k1, k2);
+      v1 = sp.v1; v2 = sp.v2; N = sp.N; span = sp.span;
+      comparable = sp.span > 0;
+    }
+    // постоянная плата начисляется и в месяцах без показаний — такой «расход» не сравниваем
+    if (!has1) v1 = yoyBlankV();
+    if (!has2) v2 = yoyBlankV();
+    recs.push({ mo, i, k1, k2, dim, has1, has2, part1, part2, cov1, cov2, comparable, N, span, v1, v2 });
   });
-  _yoy = { all, y1, y2, recs, rooms, head: yoyMode==='ytd' ? `Итого, январь — ${MONTH_FULL[curMoIdx].toLowerCase()}` : 'Итого' };
-  if (yoyMonth !== 'total' && !recs.some(r => r.mo === yoyMonth)) yoyMonth = 'total';
+  _yoy.recs = recs;
+}
+
+function setYoyBasis(b) {
+  yoyBasis = b;
+  if (!_yoy) return;
+  yoyBuildRecs();
+  if (yoyMonth !== 'total' && !_yoy.recs.some(r => r.mo === yoyMonth)) yoyMonth = 'total';
   drawYoyCards();
 }
 
 // Разложение разницы расходов на объём, цену и постоянную плату.
-// По каждой категории и месяцу: объём = Δрасход × цена прошлого года,
-// цена = Δ средней цены × расход этого года; вместе с постоянной платой
+// По каждой категории и месяцу: объём = Δрасход × цена второго года,
+// цена = Δ средней цены × расход первого года; вместе с постоянной платой
 // это ровно разница расходов — ничего не теряется.
-function priceVolume(recs, all, rooms) {
-  const roomGet = t => k => ({ cons: (rooms[t][k]?.cons||0) * TYPES[t].factor, cost: rooms[t][k]?.cost||0 });
+function priceVolume(recs) {
   const cats = [
-    { id:'e', name:'Электричество', color:'var(--elec)', tariff:'electricity',
-      get: k => ({ cons: all.elec[k]?.cons||0, cost: all.elec[k]?.cost||0 }), kids: [] },
-    { id:'w', name:'Вода', color:'var(--bath)', tariff:'water',
-      get: k => ({ cons: (all.bath[k]?.cons||0)+(all.kitch[k]?.cons||0), cost: (all.bath[k]?.cost||0)+(all.kitch[k]?.cost||0) }),
-      kids: [
-        { name:'Ванная', get: k => ({ cons: all.bath[k]?.cons||0,  cost: all.bath[k]?.cost||0 }) },
-        { name:'Кухня',  get: k => ({ cons: all.kitch[k]?.cons||0, cost: all.kitch[k]?.cost||0 }) },
-      ] },
-    { id:'h', name:'Отопление', color:'var(--heat)', tariff:'heating',
-      get: k => ({ cons: all.heat[k]?.cons||0, cost: all.heat[k]?.cost||0 }),
-      kids: HEATING_TYPES.map(t => ({ name: TYPES[t].room, get: roomGet(t) })) },
+    { id:'e', name:'Электричество', color:'var(--elec)', get: v => v.e, kids: [] },
+    { id:'w', name:'Вода', color:'var(--bath)', get: v => v.w, kids: [
+        { name:'Ванная', get: v => v.kids.wb }, { name:'Кухня', get: v => v.kids.wk } ] },
+    { id:'h', name:'Отопление', color:'var(--heat)', get: v => v.h,
+      kids: HEATING_TYPES.map(t => ({ name: TYPES[t].room, get: v => v.kids[t] })) },
   ];
   const split = get => {
     let vol = 0, price = 0;
     for (const r of recs) {
-      const a = get(r.k1), b = get(r.k2);
+      const a = get(r.v1), b = get(r.v2);
       if (a.cons > 0 && b.cons > 0) {
         const pa = a.cost / a.cons, pb = b.cost / b.cons;
         vol   += (a.cons - b.cons) * pb;
@@ -1246,8 +1361,7 @@ function priceVolume(recs, all, rooms) {
   };
   const rows = cats.map(c => {
     const { vol, price } = split(c.get);
-    let fix = 0;
-    for (const r of recs) fix += monthFixed(c.tariff, r.k1) - monthFixed(c.tariff, r.k2);
+    const fix = recs.reduce((t, r) => t + c.get(r.v1).fix - c.get(r.v2).fix, 0);
     // по комнатам постоянной платы нет: она общая на всю категорию
     const kids = c.kids.map(k => ({ name:k.name, ...split(k.get) }))
       .filter(k => Math.abs(k.vol) + Math.abs(k.price) > 0.005)
@@ -1265,36 +1379,28 @@ function setYoyMonth(key) { yoyMonth = key; drawYoyCards(); }
 
 function drawYoyCards() {
   const el = document.getElementById('yoy-cards');
-  if (!el || !_yoy) return;
-  const { all, y1, y2, recs, head, rooms } = _yoy;
-  const FULL = MONTH_FULL;
+  if (!el || !_yoy || !_yoy.recs) return;
+  const { y1, y2, recs, head } = _yoy;
   const SHORT = ['Янв','Фев','Мар','Апр','Май','Июн','Июл','Авг','Сен','Окт','Ноя','Дек'];
   const dpct = (a,b) => (a>0 && b>0) ? (a-b)/b*100 : null;
   const dHtml = p => p==null ? '<span class="delta-neutral">—</span>'
     : `<span class="${Math.abs(p)<3?'delta-neutral':p>0?'delta-up':'delta-down'}">${p>0?'+':''}${p.toFixed(0)}%</span>`;
   const eur = v => Math.abs(v) < 0.5 ? '<span class="delta-neutral">0 €</span>'
     : `<span class="${v>0?'delta-up':'delta-down'}">${v>0?'+':'−'}${fmtN(Math.abs(v),0)} €</span>`;
+  const same = yoyBasis === 'same';
 
   const comp = recs.filter(r => r.comparable);
   const sel = yoyMonth === 'total' ? null : recs.find(r => r.mo === yoyMonth);
   const scope = sel ? [sel] : comp;
 
-  // итог — только по сопоставимым месяцам
-  const m = {e:[0,0], w:[0,0], h:[0,0], c:[0,0]};
-  for (const r of scope) {
-    if (!r.comparable && !sel) continue;
-    for (const f of ['e','w','h','c']) { m[f][0] += r[f][0]; m[f][1] += r[f][1]; }
-  }
+  // сумма по выбранным записям: pick берёт число из значений года
+  const sumV = pick => scope.reduce((t, r) => [t[0] + pick(r.v1), t[1] + pick(r.v2)], [0, 0]);
+  const costOf = v => v.e.cost + v.e.fix + v.w.cost + v.w.fix + v.h.cost + v.h.fix;
+  const m = { e: sumV(v => v.e.cons), w: sumV(v => v.w.cons), h: sumV(v => v.h.cons), c: sumV(costOf) };
 
-  // потребление по комнатам: те же месяцы, что и в итоге выше
-  const roomSum = get => {
-    const t = [0,0];
-    for (const r of scope) { if (!r.comparable && !sel) continue; t[0] += get(r.k1); t[1] += get(r.k2); }
-    return t;
-  };
   const kidsOf = {
-    w: [['Ванная', k => all.bath[k]?.cons||0], ['Кухня', k => all.kitch[k]?.cons||0]],
-    h: HEATING_TYPES.map(t => [TYPES[t].room, k => (rooms[t][k]?.cons||0) * TYPES[t].factor]),
+    w: [['Ванная', v => v.kids.wb.cons], ['Кухня', v => v.kids.wk.cons]],
+    h: HEATING_TYPES.map(t => [TYPES[t].room, v => v.kids[t].cons]),
   };
   const chev = open => `<b class="chev${open ? ' open' : ''}">›</b>`;
   const metricRows = [
@@ -1303,7 +1409,7 @@ function drawYoyCards() {
     ['h', 'var(--heat)', 'Отопление',     'взв. ед.', 1, m.h],
     [null,'var(--text2)','Расходы',       '€',     2, m.c],
   ].map(([id, color, name, unit, dec, [a,b]]) => {
-    const kids = id && kidsOf[id] ? kidsOf[id].map(([n, g]) => [n, roomSum(g)]).filter(([, v]) => v[0] > 0 || v[1] > 0) : [];
+    const kids = id && kidsOf[id] ? kidsOf[id].map(([n, g]) => [n, sumV(g)]).filter(([, v]) => v[0] > 0 || v[1] > 0) : [];
     const toggle = kids.length ? ` mc-toggle" onclick="toggleYoyRooms('${id}')` : '';
     return `<div class="mc-row${toggle}">
       <span class="mc-name"><i style="background:${color}"></i><em>${name}<small>${unit}</small></em>${kids.length ? chev(yoyOpen[id]) : ''}</span>
@@ -1314,25 +1420,34 @@ function drawYoyCards() {
   }).join('');
 
   // подпись карточки
+  const upto = r => r.N === 1 ? '1-е число' : `1–${r.N} ${MONTH_GEN[r.i]}`;
   let title, tag = '';
   if (sel) {
-    title = FULL[sel.i];
-    const bad = [];
-    if (sel.part1) bad.push(`${y1}: ${Math.round(sel.cov1)} дн.`);
-    if (sel.part2) bad.push(`${y2}: ${Math.round(sel.cov2)} дн.`);
-    if (bad.length) tag = `<span class="pill warn">неполный месяц · ${bad.join(', ')}</span>`;
-    else if (!sel.has1 || !sel.has2) tag = `<span class="pill">данных нет за ${!sel.has1 ? y1 : y2}</span>`;
+    title = MONTH_FULL[sel.i];
+    if (!sel.has1 || !sel.has2) tag = `<span class="pill">данных нет за ${!sel.has1 ? y1 : y2}</span>`;
+    else if (same) {
+      if (sel.N < sel.dim) tag = `<span class="pill warn">за ${upto(sel)} в обоих годах</span>`;
+      else if (sel.span < sel.dim * 0.9) tag = `<span class="pill warn">общих дней с данными: ${sel.span}</span>`;
+    } else {
+      const bad = [];
+      if (sel.part1) bad.push(`${y1}: ${Math.round(sel.cov1)} дн.`);
+      if (sel.part2) bad.push(`${y2}: ${Math.round(sel.cov2)} дн.`);
+      if (bad.length) tag = `<span class="pill warn">неполный месяц · ${bad.join(', ')}</span>`;
+    }
   } else {
     title = head;
-    const skipped = recs.filter(r => r.has1 && r.has2 && !r.comparable).length;
-    tag = `<span class="pill">${comp.length} ${plural(comp.length,'месяц','месяца','месяцев')} в сравнении${skipped ? ` · ${skipped} неполн. не вошли` : ''}</span>`;
+    const n = comp.length;
+    let extra = '';
+    if (same) { const part = comp.filter(r => r.N < r.dim).length; if (part) extra = ` · ${part} за неполный период`; }
+    else { const skipped = recs.filter(r => r.has1 && r.has2 && !r.comparable).length; if (skipped) extra = ` · ${skipped} неполн. не вошли`; }
+    tag = `<span class="pill">${n} ${plural(n,'месяц','месяца','месяцев')} в сравнении${extra}</span>`;
   }
 
   // цена и объём
   let pvHtml = '';
   const pvScope = sel ? (sel.comparable ? [sel] : []) : comp;
   if (pvScope.length) {
-    const { rows, sum } = priceVolume(pvScope, all, rooms);
+    const { rows, sum } = priceVolume(pvScope);
     const parts = [['объём', sum.vol], ['цена', sum.price], ['постоянная плата', sum.fix]];
     const main = parts.reduce((a, b) => Math.abs(b[1]) > Math.abs(a[1]) ? b : a);
     const verdict = Math.abs(sum.total) < 0.5
@@ -1352,7 +1467,7 @@ function drawYoyCards() {
       <div class="hint">Объём — сколько вы потребили по прошлогодним ценам. Цена — на сколько изменился тариф при нынешнем потреблении. Пост. — изменение постоянной платы (общая на категорию, по комнатам не делится). Положительное значение — вы заплатили больше.</div>
     </div>`;
   } else if (sel && !sel.comparable && sel.has1 && sel.has2) {
-    pvHtml = `<div class="pv"><div class="hint">Месяц неполный — разложение на цену и объём доступно только для полных месяцев, смотрите «Итого».</div></div>`;
+    pvHtml = `<div class="pv"><div class="hint">Месяц неполный — разложение на цену и объём доступно только для полных месяцев. Переключитесь на «Тот же период» или смотрите «Итого».</div></div>`;
   }
 
   const chips = [['total','Итого'], ...recs.map(r => [r.mo, SHORT[r.i]])].map(([key, label]) => {
@@ -1361,7 +1476,19 @@ function drawYoyCards() {
     return `<button class="chip${key === yoyMonth ? ' active' : ''}"${dim} onclick="setYoyMonth('${key}')">${label}</button>`;
   }).join('');
 
-  el.innerHTML = `<div class="chips yoy-chips">${chips}</div>
+  const basisHint = (same
+    ? 'Неполный месяц сравнивается с теми же числами другого года, поэтому его можно включать в итог.'
+    : 'Неполные месяцы не входят в итог: их нельзя честно сравнить с полным.')
+    + (_yoy.todayShown ? ' ▲ на графиках выше — сегодняшний день.' : '');
+  el.innerHTML = `<div class="ctl-row yoy-basis">
+      <span class="muted">Сравнивать</span>
+      <div class="period-btns">
+        <button class="yb${same ? ' active' : ''}" onclick="setYoyBasis('same')">Тот же период</button>
+        <button class="yb${same ? '' : ' active'}" onclick="setYoyBasis('full')">Месяцы целиком</button>
+      </div>
+    </div>
+    <div class="hint" style="margin:-4px 2px 12px">${basisHint}</div>
+    <div class="chips yoy-chips">${chips}</div>
     <div class="mcard total">
       <div class="mcard-head"><b>${title}</b>${tag}</div>
       <div class="mc-row mc-hdr"><span></span><span>${y1}</span><span>${y2}</span><span>Δ</span></div>
@@ -1436,16 +1563,20 @@ function renderAnalytics() {
   setTitle('t-heat',  `Отопление по комнатам, взв. ед.${tail}`);
   setTitle('t-cost',  `Расходы, €${tail}`);
 
+  // положение «сегодня» внутри текущего месяца на месячных графиках
+  const _n = new Date(), _curKey = `${_n.getFullYear()}-${String(_n.getMonth()+1).padStart(2,'0')}`;
+  const todayIn = ks => { const i = ks.indexOf(_curKey); return i < 0 ? null : i - 0.5 + (_n.getDate() - 0.5) / daysInMonthKey(_curKey); };
+
   makeChart('chart-elec', labels, [
     {label:'кВт·ч', data:eVals, backgroundColor:'rgba(224,168,46,.8)',borderColor:'#e0a82e',borderWidth:1,borderRadius:3},
     avgDataset('', eVals, chartTheme().text, pe),
-  ],unit('кВт·ч'),{partialIdx:pe});
+  ],unit('кВт·ч'),{partialIdx:pe, today:todayIn(keys)});
 
   makeChart('chart-water', labels, [
     {label:'Ванная', data:bVals,  backgroundColor:'rgba(74,159,216,.8)',borderColor:'#4a9fd8',borderWidth:1,borderRadius:3},
     {label:'Кухня',  data:kVals,  backgroundColor:'rgba(63,169,138,.8)',borderColor:'#3fa98a',borderWidth:1,borderRadius:3},
     avgDataset('', wVals, chartTheme().text, pw),
-  ],unit('м³'),{partialIdx:pw});
+  ],unit('м³'),{partialIdx:pw, today:todayIn(keys)});
 
   // Отопление — с разбивкой по комнатам: видно, какая комната съедает больше.
   // Счётчики поставили в ноябре 2024, поэтому пустые месяцы до первого
@@ -1469,7 +1600,7 @@ function renderAnalytics() {
     borderColor: resolveColor(ROOM_COLORS[t]), borderWidth:1, borderRadius:2, stack:'h',
   }));
   makeChart('chart-heat', hLabels,
-    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text, ph)], unit('взв.ед'), {partialIdx:ph});
+    [...roomDatasets, avgDataset('', hVals.slice(hStart), chartTheme().text, ph)], unit('взв.ед'), {partialIdx:ph, today:todayIn(hKeys)});
 
   renderHeatingRooms(hKeys, roomMonthly);
 
@@ -1496,7 +1627,7 @@ function renderAnalytics() {
     {label:'Отопление',  data:cH, backgroundColor:'rgba(212,85,63,.8)',borderColor:'#d4553f',borderWidth:1,stack:'s'},
     {label:'Отопление · фикс.', data:cHf,  backgroundColor:'rgba(212,85,63,.28)',  borderColor:'#d4553f',borderWidth:1,stack:'s'},
     avgDataset('', costTotals, chartTheme().text, pc),
-  ],perDay?'€/день':'€',{partialIdx:pc});
+  ],perDay?'€/день':'€',{partialIdx:pc, today:todayIn(keys)});
 
   const hint = document.getElementById('monthly-hint');
   const estAny = [...pe, ...pw, ...ph, ...pc].length && keys.some(k => estShare(k, [all.elec, all.bath, all.kitch, all.heat]) >= 0.5);
@@ -1506,6 +1637,7 @@ function renderAnalytics() {
       : (pe.length||pw.length||ph.length||pc.length
           ? 'Бледные столбики — месяцы с неполными данными (чаще всего текущий). В пунктирное среднее они не входят. Переключитесь на «В день», чтобы сравнивать их честно.'
           : ''),
+    keys.includes(_curKey) ? '▲ на оси — сегодняшний день.' : '',
     estAny ? 'Бледными в обоих режимах показаны и месяцы, где между показаниями больше 45 дней: расход там размазан ровно, это оценка, а не замер.' : '',
   ].filter(Boolean).join(' ');
 
@@ -1775,8 +1907,9 @@ function renderDailyView() {
   ];
   if (prevVals) datasets.push({ type:'line', label:'Год назад', data: prevVals.map(round), borderColor: meta.color + '88',
     borderWidth: 1.2, pointRadius: 0, fill: false, stepped: 'middle', spanGaps: false });
+  const todayIdx = (() => { const i = (dayMs(localISO()) - first) / DAY_MS; return i >= 0 && i <= range.length - 1 ? i : null; })();
   makeChart('chart-daily', range.map(lbl), datasets, meta.unit,
-    { stacked:false, type:'line', maxTicks:7, zero:true, tooltipCb: c => `${c.dataset.label}: ${fmtN(c.parsed.y, meta.dec)} ${unitBase}` });
+    { stacked:false, type:'line', maxTicks:7, zero:true, today:todayIdx, tooltipCb: c => `${c.dataset.label}: ${fmtN(c.parsed.y, meta.dec)} ${unitBase}` });
 
   // отопление: те же сутки по комнатам (показания распределителей, без коэффициентов)
   if (sel === 'heating') {
@@ -1787,7 +1920,7 @@ function renderDailyView() {
         borderColor: DAILY_ROOM_HEX[t], backgroundColor: DAILY_ROOM_HEX[t] + '22', borderWidth: 1.5, pointRadius: 0,
         fill: false, stepped: 'middle', spanGaps: false };
     });
-    makeChart('chart-daily-rooms', range.map(lbl), roomDs, 'ед/день', { stacked:false, type:'line', maxTicks:7, zero:true });
+    makeChart('chart-daily-rooms', range.map(lbl), roomDs, 'ед/день', { stacked:false, type:'line', maxTicks:7, zero:true, today:todayIdx });
   } else if (roomsCard) {
     roomsCard.style.display = 'none';
   }
@@ -1821,7 +1954,7 @@ function renderDailyView() {
   }
   if (sumEl) sumEl.innerHTML = `<div class="chart-title">Итоги периода</div>
     <div class="kv">${rows.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')}</div>
-    <div class="hint">Каждый день получает средний расход между двумя замерами, между которыми он лежит. Пунктир — скользящее среднее по 7 дням.</div>`;
+    <div class="hint">Каждый день получает средний расход между двумя замерами, между которыми он лежит. Пунктир — скользящее среднее по 7 дням.${todayIdx != null ? ' ▲ на оси — сегодня.' : ''}</div>`;
 }
 
 // ─── IMPORT TARIFFS FROM SHEET ───────────────────────────────
