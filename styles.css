@@ -658,3 +658,15 @@ html.locked{overflow:hidden}
 .mc-name i{width:8px;height:8px;border-radius:50%;flex:none}
 .mc-name em{font-style:normal;display:flex;flex-direction:column;line-height:1.2;min-width:0}
 .mc-name small{color:var(--text2);font-size:var(--fs-cap)}
+
+/* Год к году: переключатель месяцев и разложение «цена / объём» */
+.yoy-chips{margin-bottom:12px}
+.pv{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.pv-title{font-weight:600;font-size:var(--fs-body);margin-bottom:4px}
+.pv-verdict{color:var(--text2);font-size:var(--fs-sub);margin-bottom:8px}
+.pv-row{display:grid;grid-template-columns:minmax(0,1.5fr) repeat(4,minmax(0,1fr));gap:4px;align-items:center;padding:8px 0;border-top:1px solid var(--line);font-size:var(--fs-sub)}
+.pv-row > span:nth-child(n+2),.pv-row > b{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pv-row > b{font-weight:600}
+.pv-hdr{border-top:none;padding:0 0 4px;color:var(--text2);font-size:var(--fs-cap);font-weight:600}
+.pv-sum{border-top:1.5px solid var(--surface3);font-weight:600}
+.pv .hint{margin-top:10px}
